@@ -2918,11 +2918,8 @@ finally {
     // CCSprite that recolors the logo art to the theme accent every frame it draws.
     class ThemedLogo : public CCSprite {
     public:
-        static ThemedLogo* create(std::string const& file = std::string()) {
+        static ThemedLogo* create() {
             auto* node = new ThemedLogo();
-            if (node) {
-                node->m_file = file;
-            }
             if (node && node->init()) {
                 node->autorelease();
                 return node;
@@ -2932,7 +2929,7 @@ finally {
         }
 
         bool init() override {
-            if (!CCSprite::initWithFile(!m_file.empty() ? m_file : std::string("afterflow-logo.png"_spr))) {
+            if (!CCSprite::initWithFile("afterflow-logo.png"_spr)) {
                 return false;
             }
             if (auto* program = logoShader()) {
@@ -2954,14 +2951,12 @@ finally {
 
     private:
         GLint m_tintLocation = -1;
-        std::string m_file;
     };
 
-    // file: a "_spr" resource name, or empty for the stock afterflow logo
-    CCSprite* makeLogoMark(float size, std::string const& file = std::string()) {
-        CCSprite* sprite = ThemedLogo::create(file);
+    CCSprite* makeLogoMark(float size) {
+        CCSprite* sprite = ThemedLogo::create();
         if (!sprite) {
-            sprite = CCSprite::create(!file.empty() ? file : std::string("afterflow-logo.png"_spr));
+            sprite = CCSprite::create("afterflow-logo.png"_spr);
         }
         if (!sprite) {
             return nullptr;

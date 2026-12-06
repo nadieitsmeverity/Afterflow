@@ -2918,8 +2918,11 @@ finally {
     // CCSprite that recolors the logo art to the theme accent every frame it draws.
     class ThemedLogo : public CCSprite {
     public:
-        static ThemedLogo* create() {
+        static ThemedLogo* create(std::string const& file = std::string()) {
             auto* node = new ThemedLogo();
+            if (node) {
+                node->m_file = file;
+            }
             if (node && node->init()) {
                 node->autorelease();
                 return node;
@@ -2929,7 +2932,7 @@ finally {
         }
 
         bool init() override {
-            if (!CCSprite::initWithFile("afterflow-logo.png"_spr)) {
+            if (!CCSprite::initWithFile(!m_file.empty() ? m_file : std::string("afterflow-logo.png"_spr))) {
                 return false;
             }
             if (auto* program = logoShader()) {
@@ -2951,12 +2954,14 @@ finally {
 
     private:
         GLint m_tintLocation = -1;
+        std::string m_file;
     };
 
-    CCSprite* makeLogoMark(float size) {
-        CCSprite* sprite = ThemedLogo::create();
+    // file: a "_spr" resource name, or empty for the stock afterflow logo
+    CCSprite* makeLogoMark(float size, std::string const& file = std::string()) {
+        CCSprite* sprite = ThemedLogo::create(file);
         if (!sprite) {
-            sprite = CCSprite::create("afterflow-logo.png"_spr);
+            sprite = CCSprite::create(!file.empty() ? file : std::string("afterflow-logo.png"_spr));
         }
         if (!sprite) {
             return nullptr;
@@ -9735,26 +9740,17 @@ namespace {
         face->setContentSize(CCSize(size, size));
         face->setAnchorPoint(CCPoint(0.5f, 0.5f));
 
-        for (int ring = 5; ring >= 1; --ring) {
-            auto* copy = makeLogoMark(size);
-            if (!copy) {
-                break;
+        // plain green and yellow shovel button like the other pause menu buttons: no accent
+        // tint and no halo, so it never turns purple with the theme
+        if (auto* icon = CCSprite::create("afterflow-shovel.png"_spr)) {
+            auto content = icon->getContentSize();
+            float longestSide = std::max(content.width, content.height);
+            if (longestSide > 0.f) {
+                icon->setScale(size / longestSide);
             }
-            float const grow = 1.f + 0.048f * static_cast<float>(ring);
-            copy->setScale(copy->getScale() * grow);
-            copy->setAnchorPoint(CCPoint(0.5f, 0.5f));
-            copy->setPosition(CCPoint(size * 0.5f, size * 0.5f));
-            // the logo shader already paints the mark with the accent color, so the
-            // halo copies only need the add blend and their opacity
-            copy->setOpacity(static_cast<GLubyte>(14 + (5 - ring) * 14));
-            copy->setBlendFunc({ GL_SRC_ALPHA, GL_ONE });
-            face->addChild(copy, 0);
-        }
-
-        if (auto* logo = makeLogoMark(size)) {
-            logo->setAnchorPoint(CCPoint(0.5f, 0.5f));
-            logo->setPosition(CCPoint(size * 0.5f, size * 0.5f));
-            face->addChild(logo, 1);
+            icon->setAnchorPoint(CCPoint(0.5f, 0.5f));
+            icon->setPosition(CCPoint(size * 0.5f, size * 0.5f));
+            face->addChild(icon, 1);
         }
         return face;
     }
@@ -9977,6 +9973,7 @@ class $modify(BufPauseLayer, PauseLayer) {
         }
         button->setID("afterflow-pause-button"_spr);
         this->addChild(button, 100);
+        log::info("afterflow: shovel pause button");
         button->settleAt(fallback);
     }
 };

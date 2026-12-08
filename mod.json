@@ -2,11 +2,13 @@
   "geode": "6.0.0",
   "gd": {
     "win": "2.2091",
-    "android": "2.2091"
+    "mac": "2.2091",
+    "android": "2.2091",
+    "ios": "2.2091"
   },
   "id": "afterflow.prsevend",
   "name": "Afterflow",
-  "version": "2.29.1",
+  "version": "2.29.5",
   "developer": "prsevend",
   "description": "a predictive input cheat that fixes your early clicks and makes them accurate, with customizable UI colors and a polished control panel.",
   "tags": [
@@ -31,7 +33,8 @@
       "name": "terminal",
       "description": "terminal window options",
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "terminal-enabled": {
@@ -40,7 +43,8 @@
       "description": "show the terminal button in the afterflow control panel",
       "default": true,
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybinds-title": {
@@ -48,7 +52,8 @@
       "name": "keybinds",
       "description": "change geodes keybinding anytime for afterflow",
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage": {
@@ -60,7 +65,8 @@
         "F6"
       ],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-terminal": {
@@ -72,7 +78,8 @@
         "F9"
       ],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "stage-keys-title": {
@@ -80,7 +87,8 @@
       "name": "stage keys",
       "description": "bind a key to a single stage and jump straight to it. empty means unbound",
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-tight": {
@@ -90,7 +98,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-quick": {
@@ -100,7 +109,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-steady": {
@@ -110,7 +120,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-flow": {
@@ -120,7 +131,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-deep": {
@@ -130,7 +142,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-wide": {
@@ -140,7 +153,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-max": {
@@ -150,7 +164,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-raw": {
@@ -160,7 +175,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-c1": {
@@ -170,7 +186,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-c2": {
@@ -180,7 +197,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-c3": {
@@ -190,7 +208,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "keybind-stage-c4": {
@@ -200,7 +219,8 @@
       "category": "gameplay",
       "default": [],
       "platforms": [
-        "win"
+        "win",
+        "mac"
       ]
     },
     "ui-title": {
@@ -242,7 +262,13 @@
       "type": "bool",
       "name": "glass look",
       "description": "frosted glass surfaces instead of the flat classic panel (switch it live from the style cell in the settings tab)",
-      "default": false
+      "default": true
+    },
+    "ui-language": {
+      "type": "string",
+      "name": "language",
+      "description": "language of the panel text: english, spanish, vietnamese or russian (switch it live from the lang cell in the settings tab)",
+      "default": "english"
     },
     "ui-panel-scale": {
       "type": "float",
@@ -250,24 +276,25 @@
       "description": "adjust the overall size of the control panel",
       "default": 0.7,
       "min": 0.4,
-      "max": 2.0,
+      "max": 1.2,
       "step": 0.05
     },
     "ui-font-scale": {
       "type": "float",
       "name": "font scale",
       "description": "adjust the text size in the control panel",
-      "default": 1.5,
+      "default": 1.2,
       "min": 0.8,
-      "max": 2.0,
+      "max": 1.2,
       "step": 0.05
     },
     "mobile-title": {
       "type": "title",
       "name": "mobile",
-      "description": "android options",
+      "description": "android and ios options",
       "platforms": [
-        "android"
+        "android",
+        "ios"
       ]
     },
     "mobile-floating-button": {
@@ -276,7 +303,8 @@
       "description": "also show the draggable af button on screen. the pause menu button is always there",
       "default": false,
       "platforms": [
-        "android"
+        "android",
+        "ios"
       ]
     }
   }

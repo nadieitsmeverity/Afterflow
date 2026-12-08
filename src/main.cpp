@@ -27,6 +27,7 @@
 #include <Geode/modify/RingObject.hpp>
 #include <Geode/cocos/layers_scenes_transitions_nodes/CCTransition.h>
 #include <algorithm>
+#include "afterflow-wide-font.hpp"
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -119,33 +120,32 @@ namespace {
         return objectType < 64 && ((typeMask >> objectType) & 1);
     }
 
-#ifdef AFTERFLOW_LEGACY_GEODE
-    // the 2.2081 bindings spell the game lists as gd::vector. on android that is the game's own stl
-    // and not the compiler's, so the hooks have to use exactly the type the game declares
-    using GameIntList = gd::vector<int>;
-    using GameObjectList = gd::vector<GameObject*>;
-#else
     using GameIntList = std::vector<int>;
     using GameObjectList = std::vector<GameObject*>;
-#endif
 
-    // geode 6 added CCNode::getChildByType, geode 5 (the gd 2.2081 target) only knows the tag lookup.
-    // this walks the children and returns the first one of the wanted type, which is what index 0 means
+    // Finds the first child of the wanted type. This is geode's CCNode::getChildByType(0),
+    // but written out so that both SDK lines behave the same: the count and the access have
+    // to come from the same array, because cocos2d's CCArray::objectAtIndex does not bounds
+    // check at all and would happily read past the end of the array.
     template <class T>
     T* childByType(CCNode* node) {
         if (!node) {
             return nullptr;
         }
-#ifdef AFTERFLOW_LEGACY_GEODE
-        for (auto* child : node->getChildrenExt()) {
+        auto* children = node->getChildren();
+        if (!children) {
+            return nullptr;
+        }
+        for (unsigned int index = 0; index < children->count(); ++index) {
+            auto* child = static_cast<CCNode*>(children->objectAtIndex(index));
+            if (!child) {
+                continue;
+            }
             if (auto* typed = typeinfo_cast<T*>(child)) {
                 return typed;
             }
         }
         return nullptr;
-#else
-        return node->getChildByType<T>(0);
-#endif
     }
 
     float speedPortalValue(int objectId) {
@@ -542,6 +542,13 @@ namespace {
 
         std::unordered_set<GameObject*> simulationUsedObjects;
         std::vector<ObjSnapshot> objectSnapshots;
+        // The game fires a second jump for every orb the player is touching when the
+        // button is pressed. Only the press that the mod actually sends to the real game
+        // may do that: the mod's own retap exists only inside the simulation, so letting
+        // it fire an orb again would make the ghost jump where the real player does not.
+        std::unordered_set<GameObject*> boostedOrbs;
+        bool inOrbBoost = false;
+        bool orbBoostAllowed = false;
     } state;
 
     HoldStats tapHoldHistory, robotHoldHistory;
@@ -557,6 +564,10 @@ namespace {
     bool isMarginUsed = false;
     bool g_inEditor = false;
     bool g_stageKeyCapture = false;
+    // The scene of the last scene event. Walking a scene's child array is only safe while
+    // the scene is alive, and a scene event is the one moment where we know that it is.
+    CCScene* g_currentScene = nullptr;
+    bool g_currentSceneIsEditor = false;
 
     void cycleStage(int direction);
     void setStageIndex(int stageIndex);
@@ -786,17 +797,397 @@ namespace {
         return Mod::get()->getSettingValue<bool>("ui-glass");
     }
 
+    // every surface that asks for the translucent glass alphas asks this instead. the shaders are
+    // built one tick after the panel first asks for them, and until they exist a translucent fill
+    // would let the sharp scene behind the panel show straight through - which is what made glass
+    // mode look broken until it was switched to classic and back. the classic alphas are opaque,
+    // so the panel is simply solid for that one frame and then becomes glass
+    bool glassIsLive();
+
+    // the panel and the font can be scaled between these two bounds
+    constexpr float PANEL_SCALE_MIN = 0.4f;
+    constexpr float PANEL_SCALE_MAX = 1.2f;
+    constexpr float FONT_SCALE_MIN = 0.8f;
+    constexpr float FONT_SCALE_MAX = 1.2f;
+
     float getUIPanelScale() {
-        return static_cast<float>(Mod::get()->getSettingValue<double>("ui-panel-scale"));
+        float const value = static_cast<float>(Mod::get()->getSettingValue<double>("ui-panel-scale"));
+        return std::clamp(value, PANEL_SCALE_MIN, PANEL_SCALE_MAX);
     }
 
-    constexpr float FONT_SCALE_BOOST = 1.0f;
+    // the one multiplier behind every piece of text in the deck: each label is built at its
+    // own scale and then multiplied by this and by the font scale setting. desktop and mobile
+    // are deliberately separate so fixing the size on one never moves the other
+    constexpr float DESKTOP_FONT_BOOST = 1.25f;
     // phones fit the whole deck into a much smaller space, so the type gets a little size back
-    constexpr float MOBILE_FONT_BOOST = 1.09f;
+    constexpr float MOBILE_FONT_BOOST = 0.93f;
 
     float getUIFontScale() {
-        float boost = FONT_SCALE_BOOST * (isMobileHost() ? MOBILE_FONT_BOOST : 1.f);
-        return static_cast<float>(Mod::get()->getSettingValue<double>("ui-font-scale")) * boost;
+        float const boost = isMobileHost() ? MOBILE_FONT_BOOST : DESKTOP_FONT_BOOST;
+        float const value = static_cast<float>(Mod::get()->getSettingValue<double>("ui-font-scale"));
+        return std::clamp(value, FONT_SCALE_MIN, FONT_SCALE_MAX) * boost;
+    }
+
+    // ---------------------------------------------------------------------------
+    // panel language
+    //
+    // The english text is the key: every label in the deck is written as a plain
+    // english string and looked up here, so a missing translation falls back to
+    // english instead of showing an empty row. Format strings are translated whole
+    // and their placeholders are written as {0} {1} so a language can reorder them.
+    // ---------------------------------------------------------------------------
+    enum UiLanguage { LANG_EN = 0, LANG_ES, LANG_VI, LANG_RU, LANG_COUNT };
+
+    struct Translation {
+        char const* en;
+        char const* es;
+        char const* vi;
+        char const* ru;
+    };
+
+    inline Translation const* translationFor(std::string const& english) {
+        static Translation const TABLE[] = {
+            // tabs and page titles
+            { "log", "registro", "nhật ký", "журнал" },
+            { "stage", "etapa", "giai đoạn", "ступень" },
+            { "settings", "ajustes", "cài đặt", "настройки" },
+            { "modes", "modos", "chế độ", "режимы" },
+            // settings page
+            { "theme", "tema", "chủ đề", "тема" },
+            { "glow", "brillo", "phát sáng", "свечение" },
+            { "panel", "panel", "bảng", "панель" },
+            { "font", "fuente", "chữ", "шрифт" },
+            { "style", "estilo", "kiểu", "стиль" },
+            { "lang", "idioma", "ngôn ngữ", "язык" },
+            { "on", "activado", "bật", "вкл" },
+            { "off", "desactivado", "tắt", "выкл" },
+            { "glass", "vidrio", "kính", "стекло" },
+            { "classic", "clásico", "cổ điển", "классика" },
+            { "english", "inglés", "tiếng Anh", "английский" },
+            { "spanish", "español", "tiếng Tây Ban Nha", "испанский" },
+            { "vietnamese", "vietnamita", "tiếng Việt", "вьетнамский" },
+            { "russian", "ruso", "tiếng Nga", "русский" },
+            // theme names
+            { "violet", "violeta", "tím", "фиолет" },
+            { "ocean", "océano", "biển", "океан" },
+            { "mint", "menta", "bạc hà", "мята" },
+            { "amber", "ámbar", "hổ phách", "янтарь" },
+            { "rose", "rosa", "hồng", "роза" },
+            { "mono", "mono", "đơn sắc", "моно" },
+            { "ice", "hielo", "băng", "лёд" },
+            { "sunset", "atardecer", "hoàng hôn", "закат" },
+            { "grape", "uva", "nho", "виноград" },
+            { "lime", "lima", "chanh", "лайм" },
+            { "crimson", "carmesí", "đỏ thẫm", "багрянец" },
+            { "slate", "pizarra", "xám đá", "сланец" },
+            { "dark", "oscuro", "tối", "тьма" },
+            { "white", "blanco", "trắng", "белый" },
+            { "graphene", "grafeno", "graphene", "графен" },
+            // buttons and status
+            { "credits", "créditos", "giới thiệu", "авторы" },
+            { "import", "importar", "nhập", "импорт" },
+            { "export", "exportar", "xuất", "экспорт" },
+            { "tutorial", "tutorial", "hướng dẫn", "обучение" },
+            { "copy", "copiar", "sao chép", "копия" },
+            { "expand", "ampliar", "mở rộng", "развернуть" },
+            { "terminal", "terminal", "terminal", "терминал" },
+            { "done", "listo", "xong", "готово" },
+            { "skip", "omitir", "bỏ qua", "пропустить" },
+            { "buffer on", "búfer activo", "bộ đệm bật", "буфер вкл" },
+            { "buffer off", "búfer inactivo", "bộ đệm tắt", "буфер выкл" },
+            { "the game will reopen", "el juego se reabrirá", "trò chơi sẽ mở lại", "игра перезапустится" },
+            // stage page
+            { "tight", "ajustado", "chặt", "узкий" },
+            { "quick", "rápido", "nhanh", "быстрый" },
+            { "steady", "firme", "ổn định", "ровный" },
+            { "flow", "flujo", "dòng chảy", "поток" },
+            { "deep", "profundo", "sâu", "глубокий" },
+            { "wide", "amplio", "rộng", "широкий" },
+            { "max", "máximo", "tối đa", "макс" },
+            { "raw", "bruto", "thô", "сырой" },
+            { "all modes", "todos los modos", "mọi chế độ", "все режимы" },
+            { "wave", "onda", "sóng", "волна" },
+            { "tap a stage above to apply it", "toca una etapa arriba para aplicarla", "chạm một giai đoạn ở trên để áp dụng", "нажмите ступень выше, чтобы применить" },
+            { "raw input, nothing is buffered", "entrada directa, nada se almacena", "input thô, không có gì được đệm", "прямой ввод, ничего не буферизуется" },
+            { "+ custom", "+ personalizada", "+ tùy chỉnh", "+ своя" },
+            { "remove", "quitar", "xóa", "удалить" },
+            { "key unbound", "tecla sin asignar", "chưa gán phím", "клавиша не назначена" },
+            { "key {0}", "tecla {0}", "phím {0}", "клавиша {0}" },
+            { "unbound", "sin asignar", "chưa gán", "не назначена" },
+            { "waiting for key press...  esc cancels, backspace clears", "esperando una tecla...  esc cancela, retroceso borra", "đang chờ phím...  esc hủy, backspace xóa", "ожидание нажатия...  esc отменяет, backspace очищает" },
+            { "tap + custom to make an editable copy of this stage", "toca + personalizada para crear una copia editable de esta etapa", "chạm + tùy chỉnh để tạo bản sửa được của giai đoạn này", "нажмите + своя, чтобы создать редактируемую копию ступени" },
+            { "custom stage limit reached", "se alcanzó el límite de etapas personalizadas", "đã đạt giới hạn giai đoạn tùy chỉnh", "достигнут предел своих ступеней" },
+            { "custom", "personalizada", "tùy chỉnh", "своя" },
+            { "stage: {0}", "etapa: {0}", "giai đoạn: {0}", "ступень: {0}" },
+            { "{0} {1} all  /  {2} {3} wave", "{0} {1} todos  /  {2} {3} onda", "{0} {1} mọi chế độ  /  {2} {3} sóng", "{0} {1} на всё  /  {2} {3} на волну" },
+            // modes page
+            { "ticks per mode", "ticks por modo", "tick mỗi chế độ", "тиков на режим" },
+            { "warning: over {0} ticks may lag or work worse than {1}", "aviso: mas de {0} ticks puede ir lento o funcionar peor que {1}", "cảnh báo: hơn {0} tick có thể giật hoặc tệ hơn {1}", "внимание: больше {0} тиков может тормозить или работать хуже, чем {1}" },
+            { "tune each delay with -5 / -1 / +1 / +5, up to {0} ticks", "ajusta cada retardo con -5 / -1 / +1 / +5, hasta {0} ticks", "chỉnh mỗi độ trễ bằng -5 / -1 / +1 / +5, tối đa {0} tick", "настраивай задержку клавишами -5 / -1 / +1 / +5, до {0} тиков" },
+            { "top row -5 / +5, bottom row - / +, tap the tile for auto", "fila superior -5 / +5, inferior - / +, toca el bloque para automático", "hàng trên -5 / +5, hàng dưới - / +, chạm ô để tự động", "верхний ряд -5 / +5, нижний - / +, нажмите плитку для авто" },
+            { "auto", "auto", "tự động", "авто" },
+            { "all auto", "todo auto", "tất cả tự động", "всё авто" },
+            { "cube", "cubo", "khối", "куб" },
+            { "ship", "nave", "tàu", "корабль" },
+            { "ball", "bola", "bóng", "шар" },
+            { "ufo", "ovni", "đĩa bay", "нло" },
+            { "robot", "robot", "robot", "робот" },
+            { "spider", "araña", "nhện", "паук" },
+            { "swing", "balanceo", "đung đưa", "маятник" },
+            // log page
+            { "activity log", "registro de actividad", "nhật ký hoạt động", "журнал событий" },
+            { "0 events", "0 eventos", "0 sự kiện", "0 событий" },
+            { "/ 0 events", "/ 0 eventos", "/ 0 sự kiện", "/ 0 событий" },
+            { "drag or scroll to move - tap the list to jump back to latest", "arrastra o desplaza para mover - toca la lista para volver a lo último", "kéo hoặc cuộn để di chuyển - chạm danh sách để về mới nhất", "перетаскивайте или прокручивайте - нажмите список, чтобы вернуться к последним" },
+            { "no activity yet / inputs will appear here", "aún no hay actividad / los inputs aparecerán aquí", "chưa có hoạt động / input sẽ hiện ở đây", "пока пусто / ввод появится здесь" },
+            { "starting mode: {}", "modo inicial: {}", "chế độ bắt đầu: {}", "стартовый режим: {}" },
+            { "{} cycles anywhere: 2/2 -> 4/4 -> 8/8 -> 16/8 -> 24/12 -> 32/16 -> 40/20 -> off", "{} cambia en cualquier lugar: 2/2 -> 4/4 -> 8/8 -> 16/8 -> 24/12 -> 32/16 -> 40/20 -> off", "{} đổi ở mọi nơi: 2/2 -> 4/4 -> 8/8 -> 16/8 -> 24/12 -> 32/16 -> 40/20 -> tắt", "{} переключает везде: 2/2 -> 4/4 -> 8/8 -> 16/8 -> 24/12 -> 32/16 -> 40/20 -> выкл" },
+            { "tap the afterflow logo to open the control deck", "toca el logo de afterflow para abrir el panel de control", "chạm logo afterflow để mở bảng điều khiển", "нажмите на логотип afterflow, чтобы открыть панель управления" },
+            { "{} opens the control deck", "{} abre el panel de control", "{} mở bảng điều khiển", "{} открывает панель управления" },
+            { "host os: {} ({})", "sistema: {} ({})", "hệ điều hành: {} ({})", "система: {} ({})" },
+            { "version check: up to date (v{})", "comprobación de versión: al día (v{})", "kiểm tra phiên bản: mới nhất (v{})", "проверка обновлений: актуальная версия (v{})" },
+            { "version check: version.txt is empty", "comprobación de versión: version.txt está vacío", "kiểm tra phiên bản: version.txt trống", "проверка обновлений: файл version.txt пуст" },
+            { "version check: v{} is in version.txt but the tag is not pushed yet, not showing an update", "comprobación de versión: v{} está en version.txt pero la etiqueta aún no se ha subido, no se muestra una actualización", "kiểm tra phiên bản: v{} có trong version.txt nhưng thẻ chưa được đẩy, không hiện cập nhật", "проверка обновлений: в version.txt стоит v{}, но тег ещё не отправлен, обновление не показывается" },
+            { "version check failed (http {}), installed v{}", "la comprobación de versión falló (http {}), instalada v{}", "kiểm tra phiên bản thất bại (http {}), đang cài v{}", "проверка обновлений не удалась (http {}), установлена v{}" },
+            { "version check failed: empty response", "la comprobación de versión falló: respuesta vacía", "kiểm tra phiên bản thất bại: phản hồi trống", "проверка обновлений не удалась: пустой ответ" },
+            { "downloading update from {} (target v{})", "descargando actualización desde {} (objetivo v{})", "đang tải cập nhật từ {} (mục tiêu v{})", "скачивание обновления с {} (цель v{})" },
+            { "out of date: v{} installed, latest is {}", "desactualizado: instalada v{}, la última es {}", "đã cũ: đang cài v{}, mới nhất là {}", "устаревшая версия: установлена v{}, последняя {}" },
+            { "update at {}", "actualización en {}", "cập nhật tại {}", "обновление: {}" },
+            { "terminal failed to open", "no se pudo abrir la terminal", "không mở được terminal", "не удалось открыть терминал" },
+            { "terminal failed to open: {}", "no se pudo abrir la terminal: {}", "không mở được terminal: {}", "не удалось открыть терминал: {}" },
+            { "waiting for key press...", "esperando una tecla...", "đang chờ phím...", "ожидание нажатия клавиши..." },
+            { "key capture cancelled", "captura de tecla cancelada", "đã huỷ ghi phím", "запись клавиши отменена" },
+            { "{} key cleared", "tecla de {} borrada", "đã xoá phím {}", "клавиша {} очищена" },
+            { "{} is already used by {}", "{} ya lo usa {}", "{} đã được dùng bởi {}", "{} уже занята в {}" },
+            { "stage set -> {}", "etapa fijada -> {}", "đã đặt giai đoạn -> {}", "ступень задана -> {}" },
+            { "stage off (100% raw input)", "etapa desactivada (100% entrada directa)", "đã tắt giai đoạn (100% đầu vào gốc)", "ступень выключена (100% сырой ввод)" },
+            { "stage {0}: {1} ticks all | {2} ticks wave ({3}f all | {4}f wave @ 60fps)", "etapa {0}: {1} ticks todos | {2} ticks onda ({3}f todos | {4}f onda @ 60fps)", "giai đoạn {0}: {1} tick tất cả | {2} tick sóng ({3}f tất cả | {4}f sóng @ 60fps)", "ступень {0}: {1} тиков на всё | {2} тиков на волну ({3}f на всё | {4}f на волну @ 60fps)" },
+            { "off (raw input)", "desactivado (entrada directa)", "tắt (đầu vào gốc)", "выкл (сырой ввод)" },
+            { "{} cycle -> {}", "ciclo de {} -> {}", "chu kỳ {} -> {}", "{} цикл -> {}" },
+            { "buffer ready | {} | {} cycles", "búfer listo | {} | {} ciclos", "bộ đệm sẵn sàng | {} | {} chu kỳ", "буфер готов | {} | {} циклов" },
+            // credits
+            { "afterflow - who put it together", "afterflow - quién lo hizo", "afterflow - ai đã tạo nên", "afterflow — кто это сделал" },
+            { "creator of afterflow + original ui", "creador de afterflow + interfaz original", "người tạo ra afterflow + giao diện gốc", "автор afterflow и оригинального интерфейса" },
+            { "the liquid glass style - port of the community fork", "el estilo de vidrio líquido - port de un fork de la comunidad", "kiểu kính lỏng - bản port từ fork cộng đồng", "стиль жидкого стекла — порт форка сообщества" },
+            { "baller.w21 - mobile support and a ton of stuff", "baller.w21 - soporte móvil y muchísimas cosas más", "baller.w21 - hỗ trợ di động và rất nhiều thứ", "baller.w21 — поддержка мобильных и очень много всего" },
+            { "tick", "tick", "tick", "тик" },
+            { "ticks", "ticks", "tick", "тиков" },
+            { "ticks-few", "tick", "tick", "тика" },
+            { "events-few", "eventos", "sự kiện", "события" },
+            { "raw input / stage disabled", "entrada directa / etapa apagada", "input thô / giai đoạn tắt", "прямой ввод / ступень выкл" },
+            { "event", "evento", "sự kiện", "событие" },
+            { "events", "eventos", "sự kiện", "событий" },
+            { "console", "consola", "console", "консоль" },
+            { "path", "ruta", "đường dẫn", "путь" },
+            { "unknown", "desconocida", "không rõ", "неизвестно" },
+            { "go", "ir", "đi", "далее" },
+            { "next", "siguiente", "tiếp", "далее" },
+            { "cycle stages", "cambiar etapas", "luân phiên giai đoạn", "смена ступеней" },
+            { "control panel", "panel de control", "bảng điều khiển", "панель управления" },
+            { "nyxx6_1 - a ton of ideas", "nyxx6_1 - muchísimas ideas", "nyxx6_1 - rất nhiều ý tưởng", "nyxx6_1 — очень много идей" },
+            // tutorial (full sentences: the card re-wraps them per language)
+            { "welcome to afterflow", "bienvenido a afterflow", "chào mừng đến afterflow", "добро пожаловать в afterflow" },
+            { "afterflow fixes your early clicks so they land accurately. this quick tour shows what each tab does, and you can skip it right now.", "afterflow corrige tus clics anticipados para que caigan con precisión. este tour rápido muestra qué hace cada pestaña, y puedes omitirlo ahora mismo.", "afterflow sửa những cú nhấn sớm của bạn để chúng rơi đúng lúc. chuyến tham quan nhanh này cho biết mỗi tab làm gì, và bạn có thể bỏ qua ngay bây giờ.", "afterflow исправляет ранние нажатия, чтобы они срабатывали точно. этот короткий тур покажет, что делает каждая вкладка, и его можно пропустить прямо сейчас." },
+            { "the panel", "el panel", "bảng điều khiển", "панель" },
+            { "the game pauses while this panel is open.", "el juego se pausa mientras este panel está abierto.", "trò chơi sẽ tạm dừng khi bảng này đang mở.", "игра ставится на паузу, пока эта панель открыта." },
+            { "close it any time with the x in the top right.", "ciérralo cuando quieras con la x de arriba a la derecha.", "đóng lại bất cứ lúc nào bằng chữ x ở góc trên bên phải.", "закрывайте её в любой момент крестиком в правом верхнем углу." },
+            { "close it with the x or {0}.", "ciérralo con la x o con {0}.", "đóng bằng chữ x hoặc {0}.", "закройте крестиком или клавишей {0}." },
+            { "the text up top shows whether the buffer is on.", "el texto de arriba muestra si el búfer está activo.", "dòng chữ phía trên cho biết bộ đệm đang bật hay tắt.", "текст сверху показывает, включён ли буфер." },
+            { "tap the afterflow logo any time to replay this tour.", "toca el logo de afterflow cuando quieras para repetir este tour.", "chạm logo afterflow bất cứ lúc nào để xem lại tour này.", "нажмите на логотип afterflow в любое время, чтобы повторить тур." },
+            { "log tab", "pestaña de registro", "tab nhật ký", "вкладка журнала" },
+            { "a live feed of what afterflow is doing: stage changes, predictions and update checks.", "un feed en vivo de lo que hace afterflow: cambios de etapa, predicciones y comprobaciones de actualización.", "luồng trực tiếp về những gì afterflow đang làm: đổi giai đoạn, dự đoán và kiểm tra cập nhật.", "живая лента того, что делает afterflow: смена ступеней, предсказания и проверки обновлений." },
+            { "copy puts the whole log on your clipboard.", "copiar pone todo el registro en tu portapapeles.", "sao chép đưa toàn bộ nhật ký vào bộ nhớ tạm.", "копия отправляет весь журнал в буфер обмена." },
+            { "the chips at the bottom show which extras are on: console, wave and path.", "las etiquetas de abajo muestran qué extras están activos: consola, onda y ruta.", "các nhãn ở dưới cho biết tiện ích nào đang bật: console, sóng và đường dẫn.", "метки внизу показывают, какие дополнения включены: консоль, волна и путь." },
+            { "terminal opens the log in its own window.", "terminal abre el registro en su propia ventana.", "terminal mở nhật ký trong cửa sổ riêng.", "терминал открывает журнал в отдельном окне." },
+            { "stage tab", "pestaña de etapas", "tab giai đoạn", "вкладка ступеней" },
+            { "a stage is how far afterflow may delay a click to fix it.", "una etapa es cuánto puede retrasar afterflow un clic para corregirlo.", "giai đoạn là mức afterflow có thể trì hoãn một cú nhấn để sửa nó.", "ступень — это насколько afterflow может задержать нажатие, чтобы исправить его." },
+            { "the numbers are ticks: 4 ticks is one frame at 60 fps.", "los números son ticks: 4 ticks es un fotograma a 60 fps.", "các con số là tick: 4 tick là một khung hình ở 60 fps.", "числа — это тики: 4 тика — это один кадр при 60 fps." },
+            { "a higher stage can correct earlier clicks.", "una etapa más alta puede corregir clics más tempranos.", "giai đoạn cao hơn có thể sửa những cú nhấn sớm hơn.", "более высокая ступень исправляет более ранние нажатия." },
+            { "tap a stage to switch to it.", "toca una etapa para cambiar a ella.", "chạm một giai đoạn để chuyển sang.", "нажмите на ступень, чтобы выбрать её." },
+            { "tap a stage to switch, or press {0} to cycle.", "toca una etapa para cambiar, o pulsa {0} para rotar.", "chạm để chuyển giai đoạn, hoặc nhấn {0} để luân phiên.", "нажмите на ступень или используйте {0} для переключения." },
+            { "the last stage is off, so your clicks are left untouched.", "la última etapa está apagada, así que tus clics quedan intactos.", "giai đoạn cuối là tắt, nên cú nhấn của bạn được giữ nguyên.", "последняя ступень выключена, ваши нажатия остаются как есть." },
+            { "custom stages", "etapas personalizadas", "giai đoạn tùy chỉnh", "свои ступени" },
+            { "tap + custom to copy the selected stage (up to 4).", "toca + personalizada para copiar la etapa seleccionada (hasta 4).", "chạm + tùy chỉnh để sao chép giai đoạn đang chọn (tối đa 4).", "нажмите + своя, чтобы скопировать выбранную ступень (до 4)." },
+            { "then drag the slider, tap the number and type, or use -5 / -1 / +1 / +5 to set the delay for all and wave.", "luego arrastra el control, toca el número y escribe, o usa -5 / -1 / +1 / +5 para ajustar el retardo de todos y onda.", "sau đó kéo thanh trượt, chạm vào số và gõ, hoặc dùng -5 / -1 / +1 / +5 để đặt độ trễ cho mọi chế độ và sóng.", "затем тяните ползунок, нажмите на число и введите, или используйте -5 / -1 / +1 / +5 для задержки всех режимов и волны." },
+            { "remove deletes the selected custom stage.", "quitar borra la etapa personalizada seleccionada.", "xóa sẽ xóa giai đoạn tùy chỉnh đang chọn.", "удалить убирает выбранную свою ступень." },
+            { "going over 120 ticks may lag or work worse.", "pasar de 120 ticks puede ir lento o funcionar peor.", "vượt quá 120 tick có thể gây lag hoặc hoạt động kém hơn.", "свыше 120 тиков возможны лаги или худшая работа." },
+            { "settings tab", "pestaña de ajustes", "tab cài đặt", "вкладка настроек" },
+            { "pick a theme to change the panel colors.", "elige un tema para cambiar los colores del panel.", "chọn chủ đề để đổi màu của bảng.", "выберите тему, чтобы изменить цвета панели." },
+            { "glow turns the soft glow behind the panel on or off.", "brillo activa o desactiva el brillo suave detrás del panel.", "phát sáng bật hoặc tắt hiệu ứng phát sáng mờ phía sau bảng.", "свечение включает или выключает мягкое свечение за панелью." },
+            { "credits (top right) shows who helped make this.", "créditos (arriba a la derecha) muestra quién ayudó a crear esto.", "giới thiệu (góc trên bên phải) cho biết ai đã tạo nên phần mềm này.", "авторы (в правом верхнем углу) показывают, кто это делал." },
+            { "export copies your tuning as json, import loads it back.", "exportar copia tu ajuste como json, importar lo carga.", "xuất sẽ sao chép cấu hình của bạn dưới dạng json, nhập sẽ tải lại.", "экспорт сохраняет вашу настройку в json, импорт загружает её обратно." },
+            { "you're all set", "ya está todo", "bạn đã sẵn sàng", "всё готово" },
+            { "that's everything.", "eso es todo.", "đó là tất cả.", "это всё." },
+            { "tap the afterflow logo any time to see this tour again.", "toca el logo de afterflow cuando quieras para ver este tour otra vez.", "chạm logo afterflow bất cứ lúc nào để xem lại tour này.", "нажмите на логотип afterflow в любое время, чтобы снова увидеть тур." },
+        };
+        for (auto const& entry : TABLE) {
+            if (english == entry.en) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
+    int uiLanguage() {
+        std::string const value = Mod::get()->getSettingValue<std::string>("ui-language");
+        if (value == "spanish") return LANG_ES;
+        if (value == "vietnamese") return LANG_VI;
+        if (value == "russian") return LANG_RU;
+        return LANG_EN;
+    }
+
+    char const* uiLanguageName(int language) {
+        switch (language) {
+            case LANG_ES: return "spanish";
+            case LANG_VI: return "vietnamese";
+            case LANG_RU: return "russian";
+            default: return "english";
+        }
+    }
+
+    // the panel fonts are generated from the translation table and the binary carries the matching
+    // id table, so a package whose fonts are older than its binary would look every translated
+    // character up and find nothing - the two are checked once, see panelFontCarriesGeneratedGlyphs
+    bool panelFontCarriesGeneratedGlyphs();
+
+    std::string tr(std::string const& english) {
+        int const language = uiLanguage();
+        if (language == LANG_EN || !panelFontCarriesGeneratedGlyphs()) {
+            return english;
+        }
+        auto const* entry = translationFor(english);
+        if (!entry) {
+            return english;
+        }
+        switch (language) {
+            case LANG_ES: return entry->es;
+            case LANG_VI: return entry->vi;
+            case LANG_RU: return entry->ru;
+            default: return english;
+        }
+    }
+
+    // fmt validates a format string at compile time, which a translated (runtime) string
+    // cannot satisfy, so translated format strings go through vformat with named arguments
+    template <class... Args>
+    std::string trFormat(std::string const& format, Args&... args) {
+        return fmt::vformat(format, fmt::make_format_args(args...));
+    }
+
+    // russian counts need three word forms chosen by the number, everything else only has
+    // singular and plural (vietnamese does not inflect at all, so one and many are equal)
+    std::string countNoun(int count, char const* one, char const* few, char const* many) {
+        if (uiLanguage() == LANG_RU) {
+            int const lastDigit = std::abs(count) % 10;
+            int const lastTwo = std::abs(count) % 100;
+            if (lastDigit == 1 && lastTwo != 11) {
+                return tr(one);
+            }
+            if (lastDigit >= 2 && lastDigit <= 4 && (lastTwo < 12 || lastTwo > 14)) {
+                return tr(few);
+            }
+            return tr(many);
+        }
+        return count == 1 ? tr(one) : tr(many);
+    }
+
+    std::string tickUnit(int count) {
+        return countNoun(count, "tick", "ticks-few", "ticks");
+    }
+
+    std::string eventUnit(int count) {
+        return countNoun(count, "event", "events-few", "events");
+    }
+
+    // our panel fonts and cocos' bigFont only carry ascii glyphs, so any text with accents,
+    // every language but english draws through the remap above, because only english can be
+    // sure its text is inside the range the engine reaches directly
+    bool uiFontNeedsFallback() {
+        return uiLanguage() != LANG_EN && panelFontCarriesGeneratedGlyphs();
+    }
+
+    // cocos only looks a bitmap font glyph up for ids inside its own key range, so the panel
+    // fonts declare the glyphs the translations need that are outside it at free ids inside it -
+    // and text has to be re-encoded through the same table before it reaches a label. the pairs
+    // come from tools/gen-panel-glyphs.py and are sorted, so this is a binary search.
+    unsigned int remapForWideFont(unsigned int codepoint) {
+        auto const* begin = afterflow::WIDE_FONT_SLOTS;
+        auto const* end = begin + sizeof(afterflow::WIDE_FONT_SLOTS) / sizeof(afterflow::WIDE_FONT_SLOTS[0]);
+        auto const found = std::lower_bound(
+            begin, end, codepoint,
+            [](afterflow::WideFontSlot const& slot, unsigned int value) { return slot.codepoint < value; }
+        );
+        if (found == end || found->codepoint != codepoint) {
+            return codepoint;
+        }
+        return static_cast<unsigned int>(static_cast<long long>(codepoint) + found->offset);
+    }
+
+    void appendCodepointAsUtf8(std::string& out, unsigned int codepoint) {
+        if (codepoint < 0x80) {
+            out += static_cast<char>(codepoint);
+            return;
+        }
+        static unsigned char const LEAD[5] = { 0, 0, 0xC0, 0xE0, 0xF0 };
+        int const width = codepoint < 0x800 ? 2 : (codepoint < 0x10000 ? 3 : 4);
+        out += static_cast<char>(LEAD[width] | (codepoint >> (6 * (width - 1))));
+        for (int extra = width - 2; extra >= 0; --extra) {
+            out += static_cast<char>(0x80 | ((codepoint >> (6 * extra)) & 0x3Fu));
+        }
+    }
+
+    // byte width of the well formed sequence that starts at index, 0 when the byte cannot
+    // start one - a lone continuation byte, an over long lead, or a sequence cut short
+    size_t wellFormedSequenceWidth(std::string const& text, size_t index) {
+        unsigned char const lead = static_cast<unsigned char>(text[index]);
+        size_t width = 0;
+        if (lead < 0x80) {
+            width = 1;
+        } else if (lead >= 0xC2 && lead <= 0xDF) {
+            width = 2;
+        } else if (lead >= 0xE0 && lead <= 0xEF) {
+            width = 3;
+        } else if (lead >= 0xF0 && lead <= 0xF4) {
+            width = 4;
+        }
+        if (width == 0 || index + width > text.size()) {
+            return 0;
+        }
+        for (size_t extra = 1; extra < width; ++extra) {
+            unsigned char const continuation = static_cast<unsigned char>(text[index + extra]);
+            if ((continuation & 0xC0u) != 0x80u) {
+                return 0;
+            }
+        }
+        return width;
+    }
+
+    // the last step before any text reaches a panel label: english hands it back untouched
+    std::string uiText(std::string const& text) {
+        if (!uiFontNeedsFallback()) {
+            return text;
+        }
+        std::string out;
+        out.reserve(text.size());
+        size_t index = 0;
+        while (index < text.size()) {
+            unsigned char const lead = static_cast<unsigned char>(text[index]);
+            size_t const width = wellFormedSequenceWidth(text, index);
+            // a byte that does not begin an encoded character is copied through as it is:
+            // remapping it would put some other letter on screen instead of the one we got
+            if (width <= 1) {
+                out += text[index];
+                ++index;
+                continue;
+            }
+            unsigned int codepoint = width == 2 ? (lead & 0x1Fu) : (width == 3 ? (lead & 0x0Fu) : (lead & 0x07u));
+            for (size_t extra = 1; extra < width; ++extra) {
+                codepoint = (codepoint << 6) | (static_cast<unsigned char>(text[index + extra]) & 0x3Fu);
+            }
+            appendCodepointAsUtf8(out, remapForWideFont(codepoint));
+            index += width;
+        }
+        return out;
     }
 
     std::filesystem::path macTerminalCommandPath() {
@@ -1490,14 +1881,27 @@ finally {
 
     template <class... Args>
     void say(fmt::format_string<Args...> formatString, Args&&... arguments) {
-        auto message = fmt::format(formatString, std::forward<Args>(arguments)...);
+        // the log page is part of the panel, so its lines follow the panel language too. the
+        // translated text is still a format string, so the arguments go in after the lookup.
+        // a translation with a typo in it should only cost that line, never the whole panel
+        auto const pattern = formatString.get();
+        std::string message;
+        try {
+            message = fmt::vformat(
+                tr(std::string(pattern.data(), pattern.size())),
+                fmt::make_format_args(arguments...)
+            );
+        }
+        catch (std::exception const&) {
+            message = fmt::format(formatString, std::forward<Args>(arguments)...);
+        }
         appendTerminalLog(message);
     }
 
     std::string keybindList(std::string_view settingName) {
         auto keybinds = Mod::get()->getSettingValue<std::vector<Keybind>>(settingName);
         if (keybinds.empty()) {
-            return "unbound";
+            return tr("unbound");
         }
         std::string outputText;
         for (auto const& keybind : keybinds) {
@@ -1608,15 +2012,9 @@ finally {
         "https://raw.githubusercontent.com/afterflow-gd/afterflow/refs/heads/main/version.txt";
     constexpr char const* RELEASE_URL_PREFIX =
         "https://github.com/afterflow-gd/afterflow/releases/tag/";
-    // the release carries a package per game version, so the update has to pick the one that
-    // matches the game this build was made for
-#if GEODE_COMP_GD_VERSION >= 22091
+    // the release ships one package, for gd 2.2091 on geode 6
     constexpr char const* UPDATE_ASSET_URL =
         "https://github.com/afterflow-gd/afterflow/releases/latest/download/afterflow.prsevend.geode";
-#else
-    constexpr char const* UPDATE_ASSET_URL =
-        "https://github.com/afterflow-gd/afterflow/releases/latest/download/afterflow.prsevend-2.2081.geode";
-#endif
 
     std::string cleanVersion(std::string versionText) {
         auto isWhitespace = [](char character) {
@@ -1695,7 +2093,7 @@ finally {
 
     void setUpdateOverlayText(std::string const& text) {
         if (updateOverlay.statusLabel) {
-            updateOverlay.statusLabel->setString(text.c_str());
+            updateOverlay.statusLabel->setString(uiText(text).c_str());
         }
     }
 
@@ -1849,11 +2247,7 @@ finally {
         say("downloading update from {} (target v{})", assetUrl, latestVersion);
 
         auto request = web::WebRequest();
-#ifdef AFTERFLOW_LEGACY_GEODE
-        request.timeout(std::chrono::seconds(120));
-#else
         request.timeout(asp::Duration::fromSecs(120));
-#endif
         request.onProgress([](web::WebProgress const& progress) {
             size_t downloaded = progress.downloaded();
             size_t total = progress.downloadTotal();
@@ -1894,7 +2288,8 @@ finally {
 
                     setUpdateOverlayText("Update complete! Restarting in 3 seconds...");
                     if (updateOverlay.hintLabel) {
-                        updateOverlay.hintLabel->setString("the game will reopen");
+                        auto const reopen = tr("the game will reopen");
+                        updateOverlay.hintLabel->setString(uiText(reopen).c_str());
                     }
                     if (updateOverlay.layer) {
                         updateOverlay.layer->runAction(CCSequence::create(
@@ -2504,10 +2899,17 @@ finally {
 
     std::string stageBanner() {
         if (!state.isEnabled) {
-            return "stage off (100% raw input)";
+            return tr("stage off (100% raw input)");
         }
-        return fmt::format("stage {}: {} ticks all | {} ticks wave ({:g}f all | {:g}f wave @ 60fps)",
-            state.stageIndex + 1, state.ticksAllModes, state.ticksWaveMode, state.ticksAllModes / 4.f, state.ticksWaveMode / 4.f);
+        // the numbers stay in the sentence, so the whole line is one translated format string
+        // and every language can put the stage number and the tick counts where it wants them
+        auto const stageNumber = std::to_string(state.stageIndex + 1);
+        auto const ticksAll = std::to_string(state.ticksAllModes);
+        auto const ticksWave = std::to_string(state.ticksWaveMode);
+        auto const framesAll = fmt::format("{:g}", state.ticksAllModes / 4.f);
+        auto const framesWave = fmt::format("{:g}", state.ticksWaveMode / 4.f);
+        auto const format = tr("stage {0}: {1} ticks all | {2} ticks wave ({3}f all | {4}f wave @ 60fps)");
+        return trFormat(format, stageNumber, ticksAll, ticksWave, framesAll, framesWave);
     }
 
     constexpr float DECK_WIDTH = 700.f;
@@ -2523,6 +2925,10 @@ finally {
 
     constexpr int TAB_COUNT = 4;
     constexpr float TAB_LABEL_Y = 388.f;
+    // the tab names are the loudest text in the deck, so they set its size: the layout pass
+    // used to pin them at scale 1, which both blew them up and made them ignore the font
+    // scale setting entirely
+    constexpr float TAB_LABEL_SCALE = 0.44f;
     constexpr float TAB_UNDERLINE_Y = 366.f;
     constexpr float TAB_HIT_HEIGHT = 36.f;
     constexpr float TAB_SLOT_WIDTH = CONTENT_WIDTH / static_cast<float>(TAB_COUNT);
@@ -2540,12 +2946,14 @@ finally {
     constexpr float LOG_HEIGHT = CARD_HEIGHT;
     constexpr float LOG_HEADER_Y = 320.f;
     constexpr float SETTINGS_HEADER_Y = 330.f;
+    // the title of a page is a caption, not a heading: the tab bar already shows the word
+    constexpr float PAGE_TITLE_SCALE = 0.42f;
     constexpr float LOG_DIVIDER_Y = 302.f;
     constexpr float LOG_LINE_START_Y = 282.f;
     constexpr float LOG_LINE_STEP = 44.f;
     constexpr int LOG_LINE_COUNT = 5;
 
-    constexpr float STAGE_NAME_Y = 314.f;
+    constexpr float STAGE_NAME_Y = 300.f;
     constexpr float STAGE_META_Y = 274.f;
 
     constexpr float STAGE_TRACK_X = CONTENT_X + 20.f;
@@ -2577,7 +2985,7 @@ finally {
     constexpr float TICK_LABEL_MAX_WIDTH = 92.f;
 
     constexpr float COPY_X = CONTENT_RIGHT - 20.f - 74.f;
-    constexpr float COPY_Y = LOG_HEADER_Y - 16.f;
+    constexpr float COPY_Y = SETTINGS_HEADER_Y - 16.f;
     constexpr float COPY_WIDTH = 74.f;
     constexpr float COPY_HEIGHT = 32.f;
 
@@ -2614,9 +3022,19 @@ finally {
     constexpr float SETTINGS_DIVIDER_BOTTOM = 142.f;
 
     constexpr float CREDITS_CARD_WIDTH = 452.f;
-    constexpr float CREDITS_CARD_HEIGHT = 318.f;
-    constexpr float SETTINGS_ROW_Y[2] = { 236.f, 180.f };
-    constexpr int SETTINGS_CELL_COUNT = 4;
+    constexpr float CREDITS_CARD_HEIGHT = 380.f;
+    constexpr float SETTINGS_ROW_Y[3] = { 240.f, 192.f, 144.f };
+    // the settings page is a list of small rows and the page title above it is a display
+    // font, which is about 1.6x the body font per scale unit, so the rows have to sit well
+    // under the title or the page reads as one block of equally loud text
+    // the settings page is sized to sit with the rest of the deck: the stage names are 0.58, the
+    // buttons elsewhere are 0.62, so the rows and their values match those
+    constexpr float SETTINGS_NAME_SCALE = 0.58f;
+    constexpr float SETTINGS_VALUE_SCALE = 0.58f;
+    constexpr float SETTINGS_STEP_SCALE = 0.56f;
+    constexpr float SETTINGS_CAPTION_SCALE = 0.42f;
+    constexpr float SETTINGS_BUTTON_SCALE = 0.62f;
+    constexpr int SETTINGS_CELL_COUNT = 5;
     constexpr float SETTINGS_CELL_GAP = 10.f;
     constexpr float SETTINGS_CELL_WIDTH = (CONTENT_WIDTH - 32.f - SETTINGS_CELL_GAP) * 0.5f;
     // cells 1 and 2 (panel, font) carry the -/+ steppers, cell 3 (style) is a plain toggle
@@ -2727,6 +3145,21 @@ finally {
         return getUIPrimaryColor();
     }
 
+    // The logo ships as a lavender mark. The purple themes sit right on that color, so
+    // tinting the mark with their accent would flatten it: they keep the stock logo art.
+    bool themeKeepsStockLogo() {
+        ccColor3B const primary = getUIPrimaryColor();
+        for (auto const& theme : THEMES) {
+            ccColor3B const candidate = hexColor(theme.primary);
+            if (candidate.r != primary.r || candidate.g != primary.g || candidate.b != primary.b) {
+                continue;
+            }
+            std::string const name(theme.name);
+            return name == "violet" || name == "purple" || name == "grape" || name == "classic";
+        }
+        return false;
+    }
+
     ccColor3B secondaryColor() {
         return getUISecondaryColor();
     }
@@ -2774,18 +3207,55 @@ finally {
         return lightSurface() ? color3(24, 25, 30) : color3(244, 245, 250);
     }
 
-    char const* displayFont() {
+    char const* panelDisplayFont() {
         static char const* font = geode::cocos::fileExistsInSearchPaths("afterflow-display.fnt"_spr) ? "afterflow-display.fnt"_spr : "bigFont.fnt";
         return font;
     }
 
-    char const* bodyFont() {
+    char const* panelBodyFont() {
         static char const* font = geode::cocos::fileExistsInSearchPaths("afterflow-body.fnt"_spr) ? "afterflow-body.fnt"_spr : "bigFont.fnt";
         return font;
     }
 
+    // the fonts are generated next to the id table this binary carries (tools/gen-panel-glyphs.py).
+    // a package whose fonts predate that table - an install that was never re-extracted, or a build
+    // that shipped without the generator - declares none of the moved glyphs, and every translated
+    // character would then be looked up and found missing; the two are compared once so that a
+    // mismatch reads as english instead of nothing at all
+    bool panelFontCarriesGeneratedGlyphs() {
+        static bool const carried = [] {
+            auto const fonts = { panelBodyFont(), panelDisplayFont() };
+            for (auto const* font : fonts) {
+                auto* probe = CCLabelBMFont::create("afterflow", font);
+                auto* configuration = probe ? probe->getConfiguration() : nullptr;
+                auto* characters = configuration ? configuration->getCharacterSet() : nullptr;
+                if (!characters) {
+                    log::warn("afterflow: could not read the glyph table of {}, staying on english", font);
+                    return false;
+                }
+                for (auto const& slot : afterflow::WIDE_FONT_SLOTS) {
+                    auto const id = static_cast<unsigned int>(static_cast<long long>(slot.codepoint) + slot.offset);
+                    if (characters->find(id) == characters->end()) {
+                        log::warn(
+                            "afterflow: {} has no glyph id {} - the bundled fonts are older than this build, staying on english",
+                            font, id
+                        );
+                        return false;
+                    }
+                }
+                auto const glyphs = sizeof(afterflow::WIDE_FONT_SLOTS) / sizeof(afterflow::WIDE_FONT_SLOTS[0]);
+                log::info("afterflow: {} carries all {} moved glyphs", font, glyphs);
+            }
+            return true;
+        }();
+        return carried;
+    }
+
+    // the panel fonts carry every glyph the translations need (tools/gen-panel-glyphs.py), so
+    // both scripts draw with the same typeface and metrics - only the encoding differs
     CCLabelBMFont* makeLabel(std::string const& text, bool isDisplay, float scale, ccColor3B color) {
-        auto* label = CCLabelBMFont::create(text.c_str(), isDisplay ? displayFont() : bodyFont());
+        char const* font = isDisplay ? panelDisplayFont() : panelBodyFont();
+        auto* label = CCLabelBMFont::create(uiText(text).c_str(), font);
         if (!label) {
             return nullptr;
         }
@@ -2840,47 +3310,13 @@ finally {
         "  gl_FragColor = vec4(u_tint * shade, texel.a);\n"
         "}\n";
 
-    // compiles the same sources straight through gl so a failure in the game logs why it failed
-    void logLogoShaderDiagnostics() {
-        auto const* version = reinterpret_cast<char const*>(glGetString(GL_VERSION));
-        auto const* glsl = reinterpret_cast<char const*>(glGetString(0x8B8C));
-        log::warn("afterflow: logo diag gl={} glsl={}", version ? version : "?", glsl ? glsl : "?");
+    // building the program is queued onto a main thread tick and never done from a constructor:
+    // the logo is built while the deck is, which on a launch lands at the end of the loading bar
+    bool g_logoShaderBuilt = false;
+    bool g_logoShaderRequested = false;
 
-        auto compile = [](GLenum type, char const* source, char const* label) -> GLuint {
-            GLuint shader = glCreateShader(type);
-            GLchar const* sources[1] = { source };
-            glShaderSource(shader, 1, sources, nullptr);
-            glCompileShader(shader);
-            GLint status = 0;
-            glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
-            char info[1024] = {};
-            glGetShaderInfoLog(shader, sizeof(info) - 1, nullptr, info);
-            log::warn("afterflow: logo diag {} compile={} {}", label, status, info);
-            return status != 0 ? shader : 0;
-        };
-
-        GLuint const vertexShader = compile(GL_VERTEX_SHADER, LOGO_VERTEX, "vertex");
-        GLuint const fragmentShader = compile(GL_FRAGMENT_SHADER, LOGO_FRAGMENT, "fragment");
-        if (vertexShader == 0 || fragmentShader == 0) {
-            return;
-        }
-
-        GLuint const program = glCreateProgram();
-        glAttachShader(program, vertexShader);
-        glAttachShader(program, fragmentShader);
-        glBindAttribLocation(program, kCCVertexAttrib_Position, kCCAttributeNamePosition);
-        glBindAttribLocation(program, kCCVertexAttrib_TexCoords, kCCAttributeNameTexCoord);
-        glBindAttribLocation(program, kCCVertexAttrib_Color, kCCAttributeNameColor);
-        glLinkProgram(program);
-        GLint linked = 0;
-        glGetProgramiv(program, GL_LINK_STATUS, &linked);
-        char info[1024] = {};
-        glGetProgramInfoLog(program, sizeof(info) - 1, nullptr, info);
-        log::warn("afterflow: logo diag link={} {} tint={}", linked, info, glGetUniformLocation(program, "u_tint"));
-        glDeleteProgram(program);
-        glDeleteShader(vertexShader);
-        glDeleteShader(fragmentShader);
-    }
+    bool logoShaderReady();
+    void requestLogoShader();
 
     CCGLProgram* logoShader() {
         static CCGLProgram* program = nullptr;
@@ -2902,17 +3338,31 @@ finally {
         if (linked) {
             candidate->use();
             candidate->updateUniforms();
-            GLint const tint = candidate->getUniformLocationForName("u_tint");
-            if (tint >= 0) {
-                program = candidate;
-                program->retain();
-                return program;
-            }
+            // a linked program keeps every uniform it declares, active or not, so the tint one is
+            // always there to set; a link failure keeps the stock colours
+            program = candidate;
+            program->retain();
+            candidate->release();
+            return program;
         }
         log::warn("afterflow: logo tint shader unavailable, keeping the stock logo colors");
-        logLogoShaderDiagnostics();
         candidate->release();
         return nullptr;
+    }
+
+    bool logoShaderReady() {
+        return g_logoShaderBuilt;
+    }
+
+    void requestLogoShader() {
+        if (g_logoShaderRequested || g_logoShaderBuilt) {
+            return;
+        }
+        g_logoShaderRequested = true;
+        Loader::get()->queueInMainThread([] {
+            logoShader();
+            g_logoShaderBuilt = true;
+        });
     }
 
     // CCSprite that recolors the logo art to the theme accent every frame it draws.
@@ -2932,24 +3382,61 @@ finally {
             if (!CCSprite::initWithFile("afterflow-logo.png"_spr)) {
                 return false;
             }
-            if (auto* program = logoShader()) {
-                GLint const location = program->getUniformLocationForName("u_tint");
-                if (location >= 0) {
-                    setShaderProgram(program);
-                    m_tintLocation = location;
-                }
-            }
+            // the tint program is not built here. this node is constructed while the deck is being
+            // built, which on a launch is right as the menu comes up, and compiling a shader in
+            // that window is what has taken ios down before; a main thread tick builds it and the
+            // logo keeps the stock colours for the frame or two until then (see ensureLogoShader)
+            requestLogoShader();
             return true;
         }
 
+        void onEnter() override {
+            CCSprite::onEnter();
+            if (!m_hasShader && logoShaderReady()) {
+                adoptLogoShader();
+            }
+        }
+
+        bool adoptsReadyShader() const {
+            return !m_hasShader && logoShaderReady();
+        }
+
         void draw() override {
+            // a tick may have finished the program since onEnter
+            if (adoptsReadyShader()) {
+                adoptLogoShader();
+            }
             // the custom tint shader does not link on every driver, so recolor through the
             // sprite's own vertex colour instead: same result, no shader needed
-            setColor(accentColor());
+            if (themeKeepsStockLogo() || !m_hasShader) {
+                // white keeps the stock art of the logo
+                setColor(ccColor3B(255, 255, 255));
+                if (m_hasShader && m_pShaderProgram && m_tintLocation >= 0) {
+                    // the shader paints the mark with its own tint uniform, so it needs the
+                    // stock color as well
+                    GLfloat stock[3] = { 1.f, 1.f, 1.f };
+                    m_pShaderProgram->use();
+                    m_pShaderProgram->setUniformLocationWith3fv(m_tintLocation, stock, 1);
+                }
+            }
+            else {
+                setColor(accentColor());
+            }
             CCSprite::draw();
         }
 
     private:
+        void adoptLogoShader() {
+            auto* program = logoShader();
+            if (!program) {
+                return;
+            }
+            setShaderProgram(program);
+            m_tintLocation = program->getUniformLocationForName("u_tint");
+            m_hasShader = true;
+        }
+
+        bool m_hasShader = false;
         GLint m_tintLocation = -1;
     };
 
@@ -3103,6 +3590,9 @@ finally {
         GLuint g_lensProgram = 0;
         GLuint g_blurProgram = 0;
         bool g_programsFailed = false;
+        bool g_programsRequested = false; // a main thread tick was already asked to compile them
+        bool g_wantsBackdrop = false; // a backdrop was asked for and is waiting on the programs
+        CCNode* g_backdropHidden = nullptr; // the node the waiting request has to hide while it grabs
         CCRenderTexture* g_backdrop = nullptr; // retained, blurred backdrop
 
         char const* const BLUR_VERTEX =
@@ -3238,6 +3728,25 @@ finally {
             return program;
         }
 
+        bool ensurePrograms();
+
+        // compiling a program is only ever done from a main thread tick (see requestPrograms):
+        // drawing asks this, so a build that happens mid-layout can never compile anything
+        bool programsReady() {
+            return g_lensProgram != 0 && g_blurProgram != 0;
+        }
+
+        // the cost is paid one tick after whatever wanted the glass, never inside a draw or a layout
+        void requestPrograms() {
+            if (programsReady() || g_programsRequested || g_programsFailed) {
+                return;
+            }
+            g_programsRequested = true;
+            Loader::get()->queueInMainThread([] {
+                ensurePrograms();
+            });
+        }
+
         bool ensurePrograms() {
             if (g_lensProgram && g_blurProgram) {
                 return true;
@@ -3331,10 +3840,34 @@ finally {
             if (current) {
                 keepBackdrop(current);
             }
+            // the programs and the backdrop are both born on a tick now, so whoever asked last
+            // gets served on the first frame after them (see requestPrograms)
+            if (g_wantsBackdrop && programsReady()) {
+                g_wantsBackdrop = false;
+                captureBackdrop(g_backdropHidden);
+            }
         }
 
         bool ready() {
-            return g_backdrop && ensurePrograms();
+            return g_backdrop && programsReady();
+        }
+
+        // ask for a backdrop on the next main thread tick: grabbing one mid-callback visits the
+        // whole scene, so it is done from a tick of its own and never from inside a layout
+        void requestBackdrop(CCNode* hidden) {
+            g_wantsBackdrop = true;
+            g_backdropHidden = hidden;
+            requestPrograms();
+        }
+
+        // once the programs exist a backdrop can be grabbed straight away (the panel has to be
+        // solid on the frame it opens); before that it waits for the tick that builds them
+        void captureBackdropWhenReady(CCNode* hidden) {
+            if (programsReady()) {
+                captureBackdrop(hidden);
+                return;
+            }
+            requestBackdrop(hidden);
         }
 
         // liquid press: the control under the finger squashes wide and springs back with a little wobble
@@ -3598,6 +4131,10 @@ finally {
         }
     }
 
+    bool glassIsLive() {
+        return getUIGlass() && glass::programsReady();
+    }
+
     // every translucent surface goes through here: glass when the style is on and its shaders are live,
     // per-shape polygon glass when they are not, and the classic flat fill otherwise
     void drawCurvedRect(CCDrawNode* node, CCRect const& rect, float radius, ccColor4F fill, ccColor4F border, float borderWidth, float floorAmount = -1.f) {
@@ -3605,7 +4142,11 @@ finally {
             drawCurvedRectFlat(node, rect, radius, fill, border, borderWidth);
             return;
         }
-        if (!getUIGlass() || !glass::ensurePrograms()) {
+        // the programs are never compiled here: a shader that builds while a node is being laid out
+        // (the deck is built on the first scene of a launch) used to be able to take the whole game
+        // down on ios, and the flat style is drawn until a main thread tick has built them instead,
+        // see glass::requestPrograms
+        if (!getUIGlass() || !glass::programsReady()) {
             drawCurvedRectFlat(node, rect, radius, fill, border, borderWidth);
             return;
         }
@@ -3618,7 +4159,15 @@ finally {
         // the shader samples the level, so a control would show the level through it. Push its
         // backdrop onto the panel surface instead: it stays glass, it just frosts the panel.
         shape.floor = floorAmount >= 0.f ? std::clamp(floorAmount, 0.f, 1.f) : (control ? 0.88f : 0.f);
-        shape.tint = { fill.r, fill.g, fill.b, std::clamp(fill.a * (control ? 1.35f : 1.1f), 0.03f, 0.94f) };
+        // the glass carries the theme accent, so every theme reads differently in glass mode
+        ccColor3B const accent = accentColor();
+        float const accentMix = 0.28f;
+        shape.tint = {
+            (fill.r + (accent.r - fill.r) * accentMix) / 255.f,
+            (fill.g + (accent.g - fill.g) * accentMix) / 255.f,
+            (fill.b + (accent.b - fill.b) * accentMix) / 255.f,
+            std::clamp(fill.a * (control ? 1.35f : 1.1f), 0.03f, 0.94f)
+        };
         shape.rim = std::clamp(border.a * 0.9f + (control ? 0.08f : 0.f), 0.05f, 0.4f);
         shape.lift = control ? 0.03f : 0.f;
         glass::batchFor(node)->shapes.push_back(shape);
@@ -3675,12 +4224,12 @@ finally {
         return CCRect(CHIP_X + static_cast<float>(index) * (CHIP_WIDTH + CHIP_GAP), CHIP_Y, CHIP_WIDTH, CHIP_HEIGHT);
     }
 
-    char const* chipName(int index) {
+    std::string chipName(int index) {
         static char const* names[CHIP_COUNT] = { "console", "wave", "path" };
         if (index < 0 || index >= CHIP_COUNT) {
-            return "";
+            return {};
         }
-        return names[index];
+        return tr(names[index]);
     }
 
     CCRect tabSlotRect(int index) {
@@ -3692,12 +4241,12 @@ finally {
         );
     }
 
-    char const* tabName(int index) {
+    std::string tabName(int index) {
         static char const* names[TAB_COUNT] = { "log", "stage", "settings", "modes" };
         if (index < 0 || index >= TAB_COUNT) {
-            return "";
+            return {};
         }
-        return names[index];
+        return tr(names[index]);
     }
 
     constexpr float MODE_TICK_TILE_W = 150.f;
@@ -3800,19 +4349,17 @@ finally {
 
     CCRect settingsCellRect(int index) {
         float const innerWidth = CONTENT_WIDTH - 32.f;
-        // the glow toggle and the style toggle share the top row, two plain stepper cells sit under them
-        if (index == 0 || index == 3) {
-            float const width = (innerWidth - SETTINGS_CELL_GAP) * 0.5f;
-            float const x = CONTENT_X + 16.f + (index == 3 ? width + SETTINGS_CELL_GAP : 0.f);
-            return CCRect(x, SETTINGS_ROW_Y[0] - 22.f, width, 44.f);
+        float const half = SETTINGS_CELL_WIDTH;
+        float const left = CONTENT_X + 16.f;
+        // two columns and a full width cell under them: the toggles pair up, and `font` gets the
+        // whole row so its value and its steppers never have to fight for room
+        switch (index) {
+            case 0: return CCRect(left, SETTINGS_ROW_Y[0] - 22.f, half, 44.f);
+            case 3: return CCRect(left + half + SETTINGS_CELL_GAP, SETTINGS_ROW_Y[0] - 22.f, half, 44.f);
+            case 4: return CCRect(left, SETTINGS_ROW_Y[1] - 22.f, half, 44.f);
+            case 1: return CCRect(left + half + SETTINGS_CELL_GAP, SETTINGS_ROW_Y[1] - 22.f, half, 44.f);
+            default: return CCRect(left, SETTINGS_ROW_Y[2] - 22.f, innerWidth, 44.f);
         }
-        int const column = index - 1;
-        return CCRect(
-            CONTENT_X + 16.f + static_cast<float>(column) * (SETTINGS_CELL_WIDTH + SETTINGS_CELL_GAP),
-            SETTINGS_ROW_Y[1] - 22.f,
-            SETTINGS_CELL_WIDTH,
-            44.f
-        );
     }
 
     CCRect settingsStepRect(int cell, bool plus) {
@@ -3848,9 +4395,9 @@ finally {
 
     std::string stageTitleAt(int index) {
         if (index >= STAGE_TABLE_SIZE) {
-            return fmt::format("custom {}", index - STAGE_TABLE_SIZE + 1);
+            return fmt::format("{} {}", tr("custom"), index - STAGE_TABLE_SIZE + 1);
         }
-        return stageLabelAt(index);
+        return tr(stageLabelAt(index));
     }
 
     std::string stageKeySetting(int stageIndex) {
@@ -3895,7 +4442,8 @@ finally {
                 continue;
             }
             if (keybindOnSetting(settingName, candidate)) {
-                return fmt::format("stage: {}", stageTitleAt(stageIndex));
+                auto ownerTitle = stageTitleAt(stageIndex);
+                return trFormat(tr("stage: {0}"), ownerTitle);
             }
         }
         return {};
@@ -3974,6 +4522,26 @@ finally {
         return button;
     }
 
+    // bytes of the codepoint that starts with this lead byte. counting characters instead of
+    // bytes matters here: a cyrillic letter is two bytes, so a byte cut lands inside one and
+    // leaves the label with nothing it can draw
+    size_t utf8Width(char lead) {
+        auto const value = static_cast<unsigned char>(lead);
+        if (value < 0x80) {
+            return 1;
+        }
+        if ((value >> 5) == 0x6) {
+            return 2;
+        }
+        if ((value >> 4) == 0xE) {
+            return 3;
+        }
+        if ((value >> 3) == 0x1E) {
+            return 4;
+        }
+        return 1;
+    }
+
     std::string singleLineLog(std::string text) {
         for (auto& character : text) {
             if (character == '\n' || character == '\r' || character == '\t') {
@@ -3981,8 +4549,20 @@ finally {
             }
         }
         constexpr size_t MAX_LENGTH = 30;
-        if (text.size() > MAX_LENGTH) {
-            text.resize(MAX_LENGTH - 3);
+        size_t index = 0;
+        size_t characters = 0;
+        while (index < text.size() && characters < MAX_LENGTH) {
+            index += utf8Width(text[index]);
+            ++characters;
+        }
+        if (index < text.size()) {
+            size_t limit = index;
+            for (int removed = 0; removed < 3 && limit > 0; ++removed) {
+                do {
+                    --limit;
+                } while (limit > 0 && (static_cast<unsigned char>(text[limit]) & 0xC0) == 0x80);
+            }
+            text.resize(limit);
             text += "...";
         }
         return text;
@@ -3992,20 +4572,42 @@ finally {
         if (!label) {
             return text;
         }
-        label->setString(text.c_str());
+        label->setString(uiText(text).c_str());
         if (label->getContentSize().width * label->getScale() <= maxWidth) {
             return text;
         }
         while (text.size() > 3) {
-            text.pop_back();
+            // drop a whole character, not a byte: half of a cyrillic letter draws as nothing,
+            // so it would just push the ellipsis around without shortening the line
+            size_t cut = text.size() - 1;
+            while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) {
+                --cut;
+            }
+            text.resize(cut);
             std::string candidate = text + "...";
-            label->setString(candidate.c_str());
+            label->setString(uiText(candidate).c_str());
             if (label->getContentSize().width * label->getScale() <= maxWidth) {
                 return candidate;
             }
         }
-        label->setString("");
+        label->setString(uiText("").c_str());
         return {};
+    }
+
+    // true when a log line belongs to one of the dimmed background groups. english is matched
+    // as-is, and every other language through the literal part of the translated format string
+    // (the text before the first placeholder), so the dimming survives translation
+    bool logLineIsLowPriority(std::string const& text, std::string_view english, std::string_view formatKey) {
+        if (text.find(english) != std::string::npos) {
+            return true;
+        }
+        if (uiLanguage() == LANG_EN) {
+            return false;
+        }
+        auto const translated = tr(std::string(formatKey));
+        auto const brace = translated.find('{');
+        auto const prefix = translated.substr(0, brace);
+        return !prefix.empty() && text.find(prefix) != std::string::npos;
     }
 
     void renderLogRows(
@@ -4025,16 +4627,18 @@ finally {
             }
             int const entry = newest - (rowCount - 1 - row);
             if (entry < 0 || entry >= static_cast<int>(logs.size())) {
-                label->setString("");
+                label->setString(uiText("").c_str());
                 continue;
             }
             std::string text = singleLineLog(logs[static_cast<size_t>(entry)]);
             bool const isLatest = markLatest && scroll <= 0 && row == rowCount - 1;
             text = (isLatest ? "> " : "  ") + text;
             fitLogLine(label, text, maxWidth);
-            bool lowPriority = text.find("host os") != std::string::npos
-                || text.find("loader") != std::string::npos
-                || text.find("version check") != std::string::npos;
+            // these lines are background noise, so they are drawn dimmer. the log stores the
+            // translated line, so the check has to recognise it in the active language too
+            bool lowPriority = logLineIsLowPriority(text, "host os", "host os: {} ({})")
+                || logLineIsLowPriority(text, "loader", "loader")
+                || logLineIsLowPriority(text, "version check", "version check: up to date (v{})");
             label->setScale(isLatest ? baseScale : (lowPriority ? baseScale * 0.88f : baseScale * 0.97f));
             label->setColor(isLatest ? (lightSurface() ? accentColor() : secondaryColor()) : logTextColor());
             label->setOpacity(isLatest ? 255 : (lowPriority ? 150 : 232));
@@ -4077,7 +4681,14 @@ finally {
     }
 
     bool editorSceneActive(CCScene* scene) {
-        return scene && findDescendant<LevelEditorLayer>(scene) != nullptr;
+        if (!scene) {
+            return false;
+        }
+        if (scene == g_currentScene) {
+            // walking a scene is only safe while it is alive, so the scene event caches it
+            return g_currentSceneIsEditor;
+        }
+        return findDescendant<LevelEditorLayer>(scene) != nullptr;
     }
 
     bool inEditor() {
@@ -4109,6 +4720,66 @@ finally {
     constexpr int TF_SWATCHES = 11;
     constexpr int TF_CONFIG = 12;
 
+    // The tutorial card is a fixed grid of lines, and english was hand-wrapped to it. No
+    // other language breaks on the same words, so a translated sentence is re-wrapped here
+    // and each line is then fitted to the card width by the code that draws it. The budget is
+    // counted in tenths of a latin character: a byte count would wrap a cyrillic sentence at
+    // half the length it should, and cyrillic letters are also a little wider than latin ones.
+    constexpr size_t TUTORIAL_LINE_UNITS = 44 * 10;
+
+    size_t tutorialCharUnits(std::string_view word) {
+        size_t units = 0;
+        for (size_t index = 0; index < word.size();) {
+            size_t const width = utf8Width(word[index]);
+            unsigned int codepoint = static_cast<unsigned char>(word[index]);
+            if (width > 1 && index + width <= word.size()) {
+                codepoint = static_cast<unsigned char>(word[index]) & (0xFFu >> (width + 1));
+                for (size_t offset = 1; offset < width; ++offset) {
+                    codepoint = (codepoint << 6) | (static_cast<unsigned char>(word[index + offset]) & 0x3Fu);
+                }
+            }
+            units += (codepoint >= 0x400 && codepoint <= 0x4FF) ? 12 : 10;
+            index += width;
+        }
+        return units;
+    }
+
+    std::vector<std::string> wrapTutorialLines(std::string const& sentence) {
+        std::vector<std::string> lines;
+        std::string current;
+        size_t start = 0;
+        while (start < sentence.size()) {
+            size_t end = sentence.find(' ', start);
+            if (end == std::string::npos) {
+                end = sentence.size();
+            }
+            auto word = sentence.substr(start, end - start);
+            if (!current.empty()
+                && tutorialCharUnits(current) + 10 + tutorialCharUnits(word) > TUTORIAL_LINE_UNITS) {
+                lines.push_back(current);
+                current.clear();
+            }
+            if (!current.empty()) {
+                current += " ";
+            }
+            current += word;
+            start = end + 1;
+        }
+        if (!current.empty()) {
+            lines.push_back(current);
+        }
+        if (lines.empty()) {
+            lines.push_back(sentence);
+        }
+        return lines;
+    }
+
+    void addTutorialLines(std::vector<std::string>& into, std::string const& sentence) {
+        for (auto& line : wrapTutorialLines(tr(sentence))) {
+            into.push_back(std::move(line));
+        }
+    }
+
     struct TutorialStep {
         std::string title;
         int tab;
@@ -4122,57 +4793,71 @@ finally {
     std::vector<TutorialStep> tutorialSteps() {
         bool const mobile = isMobileHost();
         std::vector<TutorialStep> steps;
-        steps.push_back({ "welcome to afterflow", -1, {
-            "afterflow fixes your early clicks so they land",
-            "accurately. this quick tour shows what each tab",
-            "does, and you can skip it right now.",
-        }, TF_NONE, false, TF_LOGO, TF_NONE });
-        steps.push_back({ "the panel", 0, {
+
+        auto build = [](std::vector<std::string> const& sentences) {
+            std::vector<std::string> lines;
+            for (auto const& sentence : sentences) {
+                addTutorialLines(lines, sentence);
+            }
+            return lines;
+        };
+
+        // the key names are runtime values, so these two lines are formatted before the
+        // sentences are wrapped
+        std::string panelCloseLine = "close it any time with the x in the top right.";
+        if (!mobile) {
+            auto const panelKeyName = panelKey();
+            panelCloseLine = trFormat(tr("close it with the x or {0}."), panelKeyName);
+        }
+        std::string stageSwitchLine = "tap a stage to switch to it.";
+        if (!mobile) {
+            auto const stageKeyName = stageKey();
+            stageSwitchLine = trFormat(tr("tap a stage to switch, or press {0} to cycle."), stageKeyName);
+        }
+
+        steps.push_back({ tr("welcome to afterflow"), -1, build({
+            "afterflow fixes your early clicks so they land accurately. this quick tour shows what each tab does, and you can skip it right now.",
+        }), TF_NONE, false, TF_LOGO, TF_NONE });
+        steps.push_back({ tr("the panel"), 0, build({
             "the game pauses while this panel is open.",
-            mobile ? std::string("close it any time with the x in the top right.")
-                   : fmt::format("close it with the x or {}.", panelKey()),
+            panelCloseLine,
             "the text up top shows whether the buffer is on.",
             "tap the afterflow logo any time to replay this tour.",
-        }, TF_DISMISS, false, TF_HEADER, TF_NONE });
-        TutorialStep logStep{ "log tab", -1, {
-            "a live feed of what afterflow is doing:",
-            "stage changes, predictions and update checks.",
+        }), TF_DISMISS, false, TF_HEADER, TF_NONE });
+        auto logSentences = std::vector<std::string>{
+            "a live feed of what afterflow is doing: stage changes, predictions and update checks.",
             "copy puts the whole log on your clipboard.",
-            "the chips at the bottom show which extras are on:",
-            "console, wave and path.",
-        }, TF_TAB0, true, TF_LOGPANE, TF_COPY };
+            "the chips at the bottom show which extras are on: console, wave and path.",
+        };
         if (!mobile) {
-            logStep.lines.push_back("terminal opens the log in its own window.");
+            logSentences.push_back("terminal opens the log in its own window.");
         }
-        steps.push_back(logStep);
-        steps.push_back({ "stage tab", -1, {
+        steps.push_back({ tr("log tab"), -1, build(logSentences), TF_TAB0, true, TF_LOGPANE, TF_COPY });
+        steps.push_back({ tr("stage tab"), -1, build({
             "a stage is how far afterflow may delay a click to fix it.",
             "the numbers are ticks: 4 ticks is one frame at 60 fps.",
             "a higher stage can correct earlier clicks.",
-            mobile ? std::string("tap a stage to switch to it.")
-                   : fmt::format("tap a stage to switch, or press {} to cycle.", stageKey()),
+            stageSwitchLine,
             "the last stage is off, so your clicks are left untouched.",
-        }, TF_TAB1, true, TF_STAGETRACK, TF_NONE });
-        steps.push_back({ "custom stages", 1, {
+        }), TF_TAB1, true, TF_STAGETRACK, TF_NONE });
+        steps.push_back({ tr("custom stages"), 1, build({
             "tap + custom to copy the selected stage (up to 4).",
-            "then drag the slider, tap the number and type, or use",
-            "-5 / -1 / +1 / +5 to set the delay for all and wave.",
+            "then drag the slider, tap the number and type, or use -5 / -1 / +1 / +5 to set the delay for all and wave.",
             "remove deletes the selected custom stage.",
             "going over 120 ticks may lag or work worse.",
-        }, TF_CUSTOM, false, TF_CUSTOM, TF_SLIDER });
-        steps.push_back({ "settings tab", -1, {
+        }), TF_CUSTOM, false, TF_CUSTOM, TF_SLIDER });
+        steps.push_back({ tr("settings tab"), -1, build({
             "pick a theme to change the panel colors.",
             "glow turns the soft glow behind the panel on or off.",
             "credits (top right) shows who helped make this.",
             "export copies your tuning as json, import loads it back.",
-        }, TF_TAB2, true, TF_SWATCHES, TF_CONFIG });
-        steps.push_back({ "you're all set", -1, {
+        }), TF_TAB2, true, TF_SWATCHES, TF_CONFIG });
+        steps.push_back({ tr("you're all set"), -1, build({
             "that's everything.",
             "tap the afterflow logo any time to see this tour again.",
-        }, TF_NONE, false, TF_LOGO, TF_NONE });
+        }), TF_NONE, false, TF_LOGO, TF_NONE });
         return steps;
     }
-
     float tutorialCardHeight(size_t lineCount) {
         return 142.f + 22.f * static_cast<float>(lineCount);
     }
@@ -4287,11 +4972,7 @@ finally {
         void ccTouchCancelled(CCTouch* touch, CCEvent* event) override;
         void registerWithTouchDispatcher() override;
         bool handleScrollWheel(float y);
-#ifdef AFTERFLOW_LEGACY_GEODE
-        void scrollWheel(float y, float x) override;
-#else
         bool scrollWheel(float y, float x) override;
-#endif
 
     private:
         enum class HitTarget {
@@ -4467,6 +5148,7 @@ finally {
         CCLabelBMFont* m_customAddLabel = nullptr;
         CCLabelBMFont* m_customRemoveLabel = nullptr;
         CCLabelBMFont* m_settingsHeaderLabel = nullptr;
+        CCLabelBMFont* m_pageTitleLabel = nullptr;
         CCLabelBMFont* m_themeCaptionLabel = nullptr;
         CCLabelBMFont* m_themeValueLabel = nullptr;
         CCLabelBMFont* m_settingsNameLabels[SETTINGS_CELL_COUNT] = {};
@@ -4526,7 +5208,9 @@ finally {
         CCPoint m_launcherDragStart;
         CCPoint m_launcherDragOffset;
         float m_deckScale = 1.f;
+        float m_launcherScale = 1.f;
         bool m_isOpen = false;
+        bool m_glassSurfacePainted = false; // the deck on screen has the glass alphas
         bool m_popupHidden = false;
         bool m_didPauseForPanel = false;
         bool m_isDraggingLauncher = false;
@@ -4664,6 +5348,7 @@ finally {
         m_dismissButton = nullptr;
         m_terminalButton = nullptr;
         m_settingsHeaderLabel = nullptr;
+        m_pageTitleLabel = nullptr;
         m_settingsHintLabel = nullptr;
         m_settingsBar = nullptr;
         m_themeSwatches = nullptr;
@@ -4746,7 +5431,7 @@ finally {
         m_deck->addChild(m_shell, 1);
         // the shadow stays under the frosted backdrop so it never tints the glass itself
         drawCurvedRectFlat(m_shell, CCRect(-12.f, -22.f, DECK_WIDTH + 24.f, DECK_HEIGHT + 22.f), DECK_RADIUS + 6.f, color4(0, 0, 0, 72), none, 0.f);
-        if (getUIGlass()) {
+        if (glassIsLive()) {
             // primary glass: the panel itself, tinted dark enough for text; secondary glass: the lighter content card
             // frosted, but solid enough that whatever is behind cannot wash out the text
             drawCurvedRect(m_shell, CCRect(0.f, 0.f, DECK_WIDTH, DECK_HEIGHT), DECK_RADIUS, color4(shellTint, 198), color4(255, 255, 255, 80), 1.f);
@@ -4761,7 +5446,7 @@ finally {
         m_deck->addChild(m_tabBar, 2);
         for (int tabSlot = 0; tabSlot < TAB_COUNT; ++tabSlot) {
             auto slot = tabSlotRect(tabSlot);
-            if (auto* tabLabel = makeLabel(tabName(m_tabOrder[tabSlot]), true, 0.66f, faintTextColor())) {
+            if (auto* tabLabel = makeLabel(tabName(m_tabOrder[tabSlot]), true, TAB_LABEL_SCALE, faintTextColor())) {
                 tabLabel->setAnchorPoint(CCPoint(0.5f, 0.5f));
                 tabLabel->setPosition(CCPoint(slot.getMidX(), TAB_LABEL_Y));
                 m_deck->addChild(tabLabel, 3);
@@ -4782,10 +5467,13 @@ finally {
         m_statusBeacon = makeDrawNode();
         m_deck->addChild(m_statusBeacon, 2);
 
-        m_statusLabel = makeLabel("buffer on", false, 0.68f, lightSurface() ? softTextColor() : secondaryColor());
-        m_statusLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
-        m_statusLabel->setPosition(CCPoint(CONTENT_RIGHT - 170.f, HEADER_Y));
-        m_deck->addChild(m_statusLabel, 3);
+        // a label the font could not build comes back empty, so every one of them is checked here
+        m_statusLabel = makeLabel(tr("buffer on"), false, 0.68f, lightSurface() ? softTextColor() : secondaryColor());
+        if (m_statusLabel) {
+            m_statusLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
+            m_statusLabel->setPosition(CCPoint(CONTENT_RIGHT - 170.f, HEADER_Y));
+            m_deck->addChild(m_statusLabel, 3);
+        }
 
         m_dismissButton = makeDeckButton(
             m_deck,
@@ -4800,27 +5488,31 @@ finally {
         m_deck->addChild(m_logHighlight, 1);
 
         m_activityLabel = makeLabel("log", true, 0.68f, logTextColor());
-        m_activityLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
-        m_activityLabel->setPosition(CCPoint(LOG_X + 22.f, LOG_HEADER_Y));
-        m_deck->addChild(m_activityLabel, 3);
-
-        float activityWidth = m_activityLabel->getContentSize().width * m_activityLabel->getScale();
-        m_activityCountLabel = makeLabel("/ 0 events", false, 0.62f, softTextColor());
-        m_activityCountLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
-        m_activityCountLabel->setPosition(CCPoint(LOG_X + 22.f + activityWidth + 10.f, LOG_HEADER_Y));
-        m_deck->addChild(m_activityCountLabel, 3);
+        float activityWidth = 0.f;
+        if (m_activityLabel) {
+            m_activityLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
+            m_activityLabel->setPosition(CCPoint(LOG_X + 22.f, LOG_HEADER_Y));
+            m_deck->addChild(m_activityLabel, 3);
+            activityWidth = m_activityLabel->getContentSize().width * m_activityLabel->getScale();
+        }
+        m_activityCountLabel = makeLabel(fmt::format("/ 0 {}", eventUnit(0)), false, 0.62f, softTextColor());
+        if (m_activityCountLabel) {
+            m_activityCountLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
+            m_activityCountLabel->setPosition(CCPoint(LOG_X + 22.f + activityWidth + 10.f, LOG_HEADER_Y));
+            m_deck->addChild(m_activityCountLabel, 3);
+        }
 
         m_copyButton = makeDeckButton(
             m_deck,
             CCRect(COPY_X, COPY_Y, COPY_WIDTH, COPY_HEIGHT),
-            "copy",
+            tr("copy"),
             false,
             false,
             0.60f
         );
         m_copyLabel = childByType<CCLabelBMFont>(m_copyButton);
 
-        m_logExpandButton = makeDeckButton(m_deck, logExpandRect(), "expand", false, false, 0.44f);
+        m_logExpandButton = makeDeckButton(m_deck, logExpandRect(), tr("expand"), false, false, 0.44f);
         if (m_logExpandButton) {
             if (auto* label = childByType<CCLabelBMFont>(m_logExpandButton)) {
                 fitLabelToWidth(label, LOG_EXPAND_WIDTH - 16.f);
@@ -4829,32 +5521,41 @@ finally {
 
         for (int index = 0; index < LOG_LINE_COUNT; ++index) {
             auto* line = makeLabel("", false, 0.96f, logTextColor());
+            if (!line) {
+                continue;
+            }
             line->setAnchorPoint(CCPoint(0.f, 0.5f));
             line->setPosition(CCPoint(LOG_X + 22.f, LOG_LINE_START_Y - static_cast<float>(index) * LOG_LINE_STEP));
             m_deck->addChild(line, 3);
             m_activityLines[index] = line;
         }
 
-        m_stageNameLabel = makeLabel("tight", true, 0.88f, onSurfaceStrong());
-        m_stageNameLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
-        m_stageNameLabel->setPosition(CCPoint(LOG_X + 22.f, STAGE_NAME_Y));
-        m_deck->addChild(m_stageNameLabel, 3);
+        m_stageNameLabel = makeLabel(tr("tight"), true, 0.62f, onSurfaceStrong());
+        if (m_stageNameLabel) {
+            m_stageNameLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
+            m_stageNameLabel->setPosition(CCPoint(LOG_X + 22.f, STAGE_NAME_Y));
+            m_deck->addChild(m_stageNameLabel, 3);
+        }
 
         m_stageIndexLabel = makeLabel("01/08", true, 0.58f, accentColor());
-        m_stageIndexLabel->setAnchorPoint(CCPoint(1.f, 0.5f));
-        m_stageIndexLabel->setPosition(CCPoint(CONTENT_RIGHT - 22.f, STAGE_NAME_Y));
-        m_deck->addChild(m_stageIndexLabel, 3);
+        if (m_stageIndexLabel) {
+            m_stageIndexLabel->setAnchorPoint(CCPoint(1.f, 0.5f));
+            m_stageIndexLabel->setPosition(CCPoint(CONTENT_RIGHT - 22.f, STAGE_NAME_Y));
+            m_deck->addChild(m_stageIndexLabel, 3);
+        }
 
         m_stageDescriptionLabel = makeLabel("", false, 0.74f, softTextColor());
-        m_stageDescriptionLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
-        m_stageDescriptionLabel->setPosition(CCPoint(LOG_X + 22.f, STAGE_META_Y));
-        m_deck->addChild(m_stageDescriptionLabel, 3);
+        if (m_stageDescriptionLabel) {
+            m_stageDescriptionLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
+            m_stageDescriptionLabel->setPosition(CCPoint(LOG_X + 22.f, STAGE_META_Y));
+            m_deck->addChild(m_stageDescriptionLabel, 3);
+        }
 
         m_stageTrack = makeDrawNode();
         m_deck->addChild(m_stageTrack, 1);
         for (int index = 0; index < stageTotalCount() && index < STAGE_MAX_STAGES; ++index) {
             auto cell = stageCellRect(index);
-            auto* nameLabel = makeLabel(stageLabelAt(index), false, 0.58f, softTextColor());
+            auto* nameLabel = makeLabel(tr(stageLabelAt(index)), false, 0.58f, softTextColor());
             if (!nameLabel) {
                 continue;
             }
@@ -4867,28 +5568,28 @@ finally {
             m_stageNameLabels[index] = nameLabel;
         }
 
-        if (auto* allLabel = makeLabel("all modes", false, 0.66f, softTextColor())) {
+        if (auto* allLabel = makeLabel(tr("all modes"), false, 0.66f, softTextColor())) {
             fitLabelToWidth(allLabel, TICK_LABEL_MAX_WIDTH);
             allLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
             allLabel->setPosition(CCPoint(LOG_X + 22.f, STAGE_TIMING_ALL_Y));
             m_deck->addChild(allLabel, 3);
             m_stageTimingLabels[0] = allLabel;
         }
-        if (auto* waveLabel = makeLabel("wave", false, 0.66f, softTextColor())) {
+        if (auto* waveLabel = makeLabel(tr("wave"), false, 0.66f, softTextColor())) {
             fitLabelToWidth(waveLabel, TICK_LABEL_MAX_WIDTH);
             waveLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
             waveLabel->setPosition(CCPoint(LOG_X + 22.f, STAGE_TIMING_WAVE_Y));
             m_deck->addChild(waveLabel, 3);
             m_stageTimingLabels[1] = waveLabel;
         }
-        if (auto* hint = makeLabel("tap a stage above to apply it", false, 0.60f, faintTextColor())) {
+        if (auto* hint = makeLabel(tr("tap a stage above to apply it"), false, 0.60f, faintTextColor())) {
             hint->setAnchorPoint(CCPoint(0.f, 0.5f));
             hint->setPosition(CCPoint(LOG_X + 22.f, STAGE_HINT_Y));
             m_deck->addChild(hint, 3);
             m_stageTimingLabels[2] = hint;
         }
         if (!isMobileHost()) {
-            if (auto* keyLabel = makeLabel("key unbound", false, 0.58f, accentColor())) {
+            if (auto* keyLabel = makeLabel(tr("key unbound"), false, 0.58f, accentColor())) {
                 auto keyRect = stageKeyRect();
                 fitLabelToWidth(keyLabel, keyRect.size.width - 16.f);
                 keyLabel->setPosition(CCPoint(keyRect.getMidX(), keyRect.getMidY()));
@@ -4926,14 +5627,14 @@ finally {
                 }
             }
         }
-        if (auto* addLabel = makeLabel("+ custom", false, 0.62f, accentColor())) {
+        if (auto* addLabel = makeLabel(tr("+ custom"), false, 0.62f, accentColor())) {
             auto addRect = customAddRect();
             fitLabelToWidth(addLabel, addRect.size.width - 12.f);
             addLabel->setPosition(CCPoint(addRect.getMidX(), addRect.getMidY()));
             m_deck->addChild(addLabel, 3);
             m_customAddLabel = addLabel;
         }
-        if (auto* removeLabel = makeLabel("remove", false, 0.62f, warningColor())) {
+        if (auto* removeLabel = makeLabel(tr("remove"), false, 0.62f, warningColor())) {
             auto removeRect = customRemoveRect();
             fitLabelToWidth(removeLabel, removeRect.size.width - 12.f);
             removeLabel->setPosition(CCPoint(removeRect.getMidX(), removeRect.getMidY()));
@@ -4942,9 +5643,22 @@ finally {
         }
 
         m_settingsHeaderLabel = makeLabel("appearance", true, 0.58f, faintTextColor());
-        m_settingsHeaderLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
-        m_settingsHeaderLabel->setPosition(CCPoint(LOG_X + 22.f, SETTINGS_HEADER_Y));
-        m_deck->addChild(m_settingsHeaderLabel, 3);
+        if (m_settingsHeaderLabel) {
+            m_settingsHeaderLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
+            m_settingsHeaderLabel->setPosition(CCPoint(LOG_X + 22.f, SETTINGS_HEADER_Y));
+            m_deck->addChild(m_settingsHeaderLabel, 3);
+        }
+
+        // every page carries the same title in the same spot, and it is a small caption
+        // rather than a second heading: the tab bar above already shows the same word, so
+        // the title only has to name the page without competing with the highlight pill
+        m_pageTitleLabel = makeLabel("log", true, PAGE_TITLE_SCALE, faintTextColor());
+        if (m_pageTitleLabel) {
+            m_pageTitleLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
+            m_pageTitleLabel->setPosition(CCPoint(LOG_X + 22.f, SETTINGS_HEADER_Y));
+            fitLabelToWidth(m_pageTitleLabel, TAB_IND_WIDTH);
+            m_deck->addChild(m_pageTitleLabel, 3);
+        }
 
         m_settingsBar = makeDrawNode();
         m_deck->addChild(m_settingsBar, 1);
@@ -4961,13 +5675,13 @@ finally {
         drawCurvedRectFlat(m_settingsBar, CCRect(CONTENT_X + 20.f, SETTINGS_DIVIDER_TOP, CONTENT_WIDTH - 40.f, 1.f), 0.5f, panelTint(18), panelTint(18), 0.f);
         drawCurvedRectFlat(m_settingsBar, CCRect(CONTENT_X + 20.f, SETTINGS_DIVIDER_BOTTOM, CONTENT_WIDTH - 40.f, 1.f), 0.5f, panelTint(18), panelTint(18), 0.f);
 
-        if (auto* themeLabel = makeLabel("theme", true, 0.52f, faintTextColor())) {
+        if (auto* themeLabel = makeLabel(tr("theme"), true, SETTINGS_CAPTION_SCALE, faintTextColor())) {
             themeLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
             themeLabel->setPosition(CCPoint(CONTENT_X + 20.f, THEME_LABEL_Y));
             m_deck->addChild(themeLabel, 3);
             m_themeCaptionLabel = themeLabel;
         }
-        if (auto* themeName = makeLabel("", false, 0.56f, accentColor())) {
+        if (auto* themeName = makeLabel("", false, SETTINGS_VALUE_SCALE, accentColor())) {
             themeName->setAnchorPoint(CCPoint(1.f, 0.5f));
             themeName->setPosition(CCPoint(CONTENT_RIGHT - 20.f, THEME_LABEL_Y));
             m_deck->addChild(themeName, 3);
@@ -4990,10 +5704,11 @@ finally {
             }
         }
 
-        char const* settingsNames[SETTINGS_CELL_COUNT] = { "glow", "panel", "font", "style" };
+        char const* settingsNames[SETTINGS_CELL_COUNT] = { "glow", "panel", "font", "style", "lang" };
         for (int cell = 0; cell < SETTINGS_CELL_COUNT; ++cell) {
             auto rect = settingsCellRect(cell);
-            if (auto* name = makeLabel(settingsNames[cell], false, 0.62f, softTextColor())) {
+            if (auto* name = makeLabel(tr(settingsNames[cell]), false, SETTINGS_NAME_SCALE, softTextColor())) {
+                fitLabelToWidth(name, rect.size.width * 0.48f);
                 name->setAnchorPoint(CCPoint(0.f, 0.5f));
                 name->setPosition(CCPoint(rect.getMinX() + 16.f, rect.getMidY()));
                 m_deck->addChild(name, 3);
@@ -5002,7 +5717,14 @@ finally {
             float const valueRight = (cell == 1 || cell == 2)
                 ? settingsStepRect(cell, false).getMinX() - 10.f
                 : rect.getMaxX() - 16.f;
-            if (auto* value = makeLabel("", false, 0.62f, logTextColor())) {
+            if (auto* value = makeLabel("", false, SETTINGS_VALUE_SCALE, logTextColor())) {
+                float const nameRoom = m_settingsNameLabels[cell]
+                    ? m_settingsNameLabels[cell]->getContentSize().width * m_settingsNameLabels[cell]->getScale()
+                    : 0.f;
+                float const valueRoom = (cell == 1 || cell == 2)
+                    ? valueRight - rect.getMinX() - 24.f
+                    : rect.size.width - 32.f - nameRoom - 8.f;
+                fitLabelToWidth(value, std::max(valueRoom, 30.f));
                 value->setAnchorPoint(CCPoint(1.f, 0.5f));
                 value->setPosition(CCPoint(valueRight, rect.getMidY()));
                 m_deck->addChild(value, 3);
@@ -5012,7 +5734,7 @@ finally {
         for (int cell = 1; cell < SETTINGS_STEP_CELL_COUNT; ++cell) {
             for (int which = 0; which < 2; ++which) {
                 auto rect = settingsStepRect(cell, which == 1);
-                if (auto* glyph = makeLabel(which == 1 ? "+" : "-", false, 0.6f, softTextColor())) {
+                if (auto* glyph = makeLabel(which == 1 ? "+" : "-", false, SETTINGS_STEP_SCALE, softTextColor())) {
                     glyph->setPosition(CCPoint(rect.getMidX(), rect.getMidY()));
                     m_deck->addChild(glyph, 3);
                     m_settingsStepLabels[(cell - 1) * 2 + which] = glyph;
@@ -5020,14 +5742,16 @@ finally {
             }
         }
 
-        m_importButton = makeDeckButton(m_deck, configButtonRect(0), "import", false, false, 0.58f);
-        m_exportButton = makeDeckButton(m_deck, configButtonRect(1), "export", false, false, 0.58f);
-        m_tutorialButton = makeDeckButton(m_deck, configButtonRect(2), "tutorial", false, false, 0.58f, true);
+        m_importButton = makeDeckButton(m_deck, configButtonRect(0), tr("import"), false, false, SETTINGS_BUTTON_SCALE);
+        m_exportButton = makeDeckButton(m_deck, configButtonRect(1), tr("export"), false, false, SETTINGS_BUTTON_SCALE);
+        m_tutorialButton = makeDeckButton(m_deck, configButtonRect(2), tr("tutorial"), false, false, SETTINGS_BUTTON_SCALE, true);
 
-        m_configStatusLabel = makeLabel("", false, 0.54f, faintTextColor());
-        m_configStatusLabel->setAnchorPoint(CCPoint(1.f, 0.5f));
-        m_configStatusLabel->setPosition(CCPoint(CONTENT_RIGHT - 18.f, CONFIG_BUTTON_Y));
-        m_deck->addChild(m_configStatusLabel, 3);
+        m_configStatusLabel = makeLabel("", false, SETTINGS_NAME_SCALE, faintTextColor());
+        if (m_configStatusLabel) {
+            m_configStatusLabel->setAnchorPoint(CCPoint(1.f, 0.5f));
+            m_configStatusLabel->setPosition(CCPoint(CONTENT_RIGHT - 18.f, CONFIG_BUTTON_Y));
+            m_deck->addChild(m_configStatusLabel, 3);
+        }
 
         m_modeTicksPane = CCNode::create();
         m_modeTicksPane->setPosition(CCPoint(0.f, 0.f));
@@ -5051,13 +5775,13 @@ finally {
             }
         }
         drawCurvedRect(m_modeTicksBar, modeTicksAutoRect(), 7.f, panelTint(10), panelTint(28), 1.f);
-        if (auto* header = makeLabel("ticks per mode", true, 0.62f, logTextColor())) {
+        if (auto* header = makeLabel(tr("ticks per mode"), true, 0.62f, logTextColor())) {
             header->setAnchorPoint(CCPoint(0.f, 0.5f));
             header->setPosition(CCPoint(LOG_X + 22.f, SETTINGS_HEADER_Y));
             m_modeTicksPane->addChild(header, 2);
             m_modeTicksHeaderLabel = header;
         }
-        if (auto* hint = makeLabel("top row -5 / +5, bottom row - / +, tap the tile for auto", false, 0.58f, faintTextColor())) {
+        if (auto* hint = makeLabel(tr("top row -5 / +5, bottom row - / +, tap the tile for auto"), false, 0.58f, faintTextColor())) {
             fitLabelToWidth(hint, CONTENT_WIDTH - 44.f);
             hint->setAnchorPoint(CCPoint(0.f, 0.5f));
             hint->setPosition(CCPoint(LOG_X + 22.f, MODE_TICKS_HINT_Y));
@@ -5102,14 +5826,14 @@ finally {
                         m_modeTickIcons[index] = icon;
                     }
                 }
-                if (auto* name = makeLabel(MODE_TICK_NAMES[index], true, 0.56f, softTextColor())) {
+                if (auto* name = makeLabel(tr(MODE_TICK_NAMES[index]), true, 0.56f, softTextColor())) {
                     fitLabelToWidth(name, MODE_TICK_TILE_W - 20.f);
                     name->setAnchorPoint(CCPoint(0.5f, 0.5f));
                     name->setPosition(CCPoint(cell.getMidX(), cell.getMaxY() - 10.f));
                     m_modeTicksPane->addChild(name, 2);
                     m_modeTickNameLabels[index] = name;
                 }
-                if (auto* value = makeLabel("auto", false, 0.54f, faintTextColor())) {
+                if (auto* value = makeLabel(tr("auto"), false, 0.54f, faintTextColor())) {
                     value->setAnchorPoint(CCPoint(0.5f, 0.5f));
                     value->setPosition(CCPoint(cell.getMidX(), cell.getMaxY() - 46.f));
                     m_modeTicksPane->addChild(value, 2);
@@ -5127,7 +5851,7 @@ finally {
                 }
             }
         }
-        if (auto* autoLabel = makeLabel("all auto", false, 0.60f, accentColor())) {
+        if (auto* autoLabel = makeLabel(tr("all auto"), false, 0.60f, accentColor())) {
             auto rect = modeTicksAutoRect();
             fitLabelToWidth(autoLabel, rect.size.width - 12.f);
             autoLabel->setPosition(CCPoint(rect.getMidX(), rect.getMidY()));
@@ -5144,7 +5868,7 @@ finally {
             auto* back = makeDrawNode();
             drawCurvedRect(back, CCRect(0.f, 0.f, rect.size.width, rect.size.height), 6.f, panelTint(6), panelTint(18), 1.f);
             button->addChild(back);
-            if (auto* label = makeLabel("credits", false, 0.5f, softTextColor())) {
+            if (auto* label = makeLabel(tr("credits"), false, SETTINGS_BUTTON_SCALE, softTextColor())) {
                 label->setPosition(CCPoint(rect.size.width * 0.5f, rect.size.height * 0.5f));
                 fitLabelToWidth(label, rect.size.width - 10.f);
                 button->addChild(label);
@@ -5155,6 +5879,8 @@ finally {
 
         applyTab();
         buildTutorialLayer();
+        // recorded here, not by the caller: every surface above chose its alphas from this
+        m_glassSurfacePainted = glassIsLive();
     }
 
     void AfterflowOverlay::rebuildDeck() {
@@ -5190,13 +5916,22 @@ finally {
 
         // phones have far less usable width, so they get almost the whole safe area and a higher size cap
         bool const mobile = isMobileHost();
-        float const fitMargin = mobile ? 0.97f : 0.86f;
+        // the fit limit is the ceiling of the panel scale setting: it has to leave room for a
+        // panel that is asked to be bigger, otherwise the deck cannot grow and the whole ui
+        // (every control is a child of the deck) stops scaling with the setting
+        float const fitMargin = mobile ? 1.0f : 0.98f;
         float const comfortCap = mobile ? 1.f : 0.94f;
         float fitScale = std::min(fitMargin * safeArea.size.width / DECK_WIDTH, fitMargin * safeArea.size.height / DECK_HEIGHT);
         float comfortableScale = std::min(fitScale, comfortCap);
         m_deckScale = std::min(std::max(comfortableScale * getUIPanelScale(), 0.2f), fitScale);
         m_deck->setScale(m_deckScale);
         m_deck->setPosition(CCPoint(safeArea.getMidX(), safeArea.getMidY()));
+
+        // the floating launcher is part of the same ui, so it follows the panel scale too
+        m_launcherScale = std::clamp(getUIPanelScale(), 0.75f, 1.25f);
+        if (m_launcher) {
+            m_launcher->setScale(m_isDraggingLauncher ? m_launcherScale * 1.08f : m_launcherScale);
+        }
 
         double savedX = Mod::get()->getSavedValue<double>("ui-button-x", -1.0);
         double savedY = Mod::get()->getSavedValue<double>("ui-button-y", -1.0);
@@ -5266,9 +6001,10 @@ finally {
         m_deck->addChild(m_creditsLayer, 40);
 
         if (auto* shade = makeDrawNode()) {
+            // in glass mode the sheet keeps some of the frosted backdrop, so the shade stays light
             shade->drawRect(
                 CCRect(0.f, 0.f, DECK_WIDTH, DECK_HEIGHT),
-                color4(4, 5, 8, 196),
+                color4(4, 5, 8, glassIsLive() ? 120 : 196),
                 0.f,
                 color4(0, 0, 0, 0)
             );
@@ -5292,14 +6028,27 @@ finally {
         }
 
         if (auto* back = makeDrawNode()) {
-            drawCurvedRect(
-                back,
-                CCRect(0.f, 0.f, width, height),
-                14.f,
-                color4(getUISurfaceColor(), 252),
-                color4(accentColor(), 96),
-                1.f
-            );
+            if (glassIsLive()) {
+                // the credits sheet is glass as well, so the deck stays visible through it
+                drawCurvedRect(
+                    back,
+                    CCRect(0.f, 0.f, width, height),
+                    14.f,
+                    color4(getUISurfaceColor(), lightSurface() ? 228 : 210),
+                    color4(accentColor(), 96),
+                    1.f
+                );
+            }
+            else {
+                drawCurvedRect(
+                    back,
+                    CCRect(0.f, 0.f, width, height),
+                    14.f,
+                    color4(getUISurfaceColor(), 252),
+                    color4(accentColor(), 96),
+                    1.f
+                );
+            }
             back->drawSegment(
                 CCPoint(20.f, height - 92.f),
                 CCPoint(width - 20.f, height - 92.f),
@@ -5309,12 +6058,12 @@ finally {
             sheet->addChild(back, 1);
         }
 
-        if (auto* title = makeLabel("credits", true, 0.88f, accentColor())) {
+        if (auto* title = makeLabel(tr("credits"), true, 0.88f, accentColor())) {
             title->setAnchorPoint(CCPoint(0.f, 0.5f));
             title->setPosition(CCPoint(22.f, height - 38.f));
             sheet->addChild(title, 2);
         }
-        if (auto* subtitle = makeLabel("afterflow - who put it together", false, 0.44f, faintTextColor())) {
+        if (auto* subtitle = makeLabel(tr("afterflow - who put it together"), false, 0.44f, faintTextColor())) {
             subtitle->setAnchorPoint(CCPoint(0.f, 0.5f));
             subtitle->setPosition(CCPoint(22.f, height - 64.f));
             sheet->addChild(subtitle, 2);
@@ -5339,18 +6088,19 @@ finally {
             char const* name;
             char const* role;
         };
-        CreditRow const rows[3] = {
-            { "sv", "sevend", "creator of afterflow + original ui" },
-            { "sa", "Sir Abraham Creakstopher the second", "baller.w21 - mobile support and a ton of stuff" },
-            { "lg", "Legion", "nyxx6_1 - a ton of ideas" },
+        CreditRow const rows[4] = {
+            { "fl", "flsyze", tr("creator of afterflow + original ui").c_str() },
+            { "br", "bare", tr("the liquid glass style - port of the community fork").c_str() },
+            { "sa", "Sir Abraham Creakstopher the second", tr("baller.w21 - mobile support and a ton of stuff").c_str() },
+            { "lg", "Legion", tr("nyxx6_1 - a ton of ideas").c_str() },
         };
         float const rowX = 20.f;
         float const rowW = width - 40.f;
         float const rowH = 54.f;
         float const rowGap = 8.f;
         float const rowBottom = 24.f;
-        for (int index = 0; index < 3; ++index) {
-            float const y = rowBottom + static_cast<float>(2 - index) * (rowH + rowGap);
+        for (int index = 0; index < 4; ++index) {
+            float const y = rowBottom + static_cast<float>(3 - index) * (rowH + rowGap);
             CCRect const rect(rowX, y, rowW, rowH);
             auto* rowBack = makeDrawNode();
             if (!rowBack) {
@@ -5450,14 +6200,14 @@ finally {
             sheet->addChild(back, 1);
         }
 
-        m_logViewTitleLabel = makeLabel("activity log", true, 0.82f, accentColor());
+        m_logViewTitleLabel = makeLabel(tr("activity log"), true, 0.82f, accentColor());
         if (m_logViewTitleLabel) {
             m_logViewTitleLabel->setAnchorPoint(CCPoint(0.f, 0.5f));
             m_logViewTitleLabel->setPosition(CCPoint(24.f, height - 32.f));
             sheet->addChild(m_logViewTitleLabel, 2);
         }
 
-        m_logViewCountLabel = makeLabel("0 events", false, 0.52f, faintTextColor());
+        m_logViewCountLabel = makeLabel(fmt::format("0 {}", eventUnit(0)), false, 0.52f, faintTextColor());
         if (m_logViewCountLabel) {
             m_logViewCountLabel->setAnchorPoint(CCPoint(1.f, 0.5f));
             m_logViewCountLabel->setPosition(CCPoint(width - 60.f, height - 32.f));
@@ -5490,7 +6240,7 @@ finally {
             m_logViewLines[row] = line;
         }
 
-        if (auto* hint = makeLabel("drag or scroll to move - tap the list to jump back to latest", false, 0.4f, faintTextColor())) {
+        if (auto* hint = makeLabel(tr("drag or scroll to move - tap the list to jump back to latest"), false, 0.4f, faintTextColor())) {
             hint->setAnchorPoint(CCPoint(0.5f, 0.5f));
             hint->setPosition(CCPoint(width * 0.5f, 12.f));
             fitLabelToWidth(hint, width - 40.f);
@@ -5566,6 +6316,15 @@ finally {
             }
         }
         m_lastAppliedTab = m_activeTab;
+        if (m_pageTitleLabel) {
+            // the title of the card always reads the page that is open, and it stays inside
+            // the width of the highlight pill above so the two never fight for attention
+            m_pageTitleLabel->setString(uiText(tabName(m_activeTab)).c_str());
+            // start from the plain size every time, so switching to a shorter page name does
+            // not leave the title at the size the previous (longer) name needed
+            m_pageTitleLabel->setScale(PAGE_TITLE_SCALE * getUIFontScale());
+            fitLabelToWidth(m_pageTitleLabel, TAB_IND_WIDTH);
+        }
         if (m_modeTicksPane) { m_modeTicksPane->setVisible(m_activeTab == 3); }
 
         if (m_modeTicksBar) { m_modeTicksBar->setVisible(true); }
@@ -5578,17 +6337,25 @@ finally {
             if (m_modeTickBtnLabels[index]) { m_modeTickBtnLabels[index]->setVisible(true); }
         }
         if (m_modeTicksHeaderLabel) {
-            m_modeTicksHeaderLabel->setString("ticks per mode");
+            m_modeTicksHeaderLabel->setString(uiText(tr("ticks per mode")).c_str());
+            m_modeTicksHeaderLabel->setVisible(false);
         }
         if (m_modeTicksHintLabel) {
-            m_modeTicksHintLabel->setString("top row -5 / +5, bottom row - / +, tap the tile for auto");
+            m_modeTicksHintLabel->setString(uiText(tr("top row -5 / +5, bottom row - / +, tap the tile for auto")).c_str());
         }
         bool const showLog = m_activeTab == 0;
         bool const showStage = m_activeTab == 1;
         bool const showSettings = m_activeTab == 2;
 
-        if (m_activityLabel) { m_activityLabel->setVisible(showLog); }
-        if (m_activityCountLabel) { m_activityCountLabel->setVisible(showLog); }
+        if (m_activityLabel) { m_activityLabel->setVisible(false); }
+        if (m_activityCountLabel) {
+            m_activityCountLabel->setVisible(showLog);
+            if (showLog && m_pageTitleLabel) {
+                // the counter sits right next to the page title
+                float const titleWidth = m_pageTitleLabel->getContentSize().width * m_pageTitleLabel->getScale();
+                m_activityCountLabel->setPosition(CCPoint(LOG_X + 22.f + titleWidth + 10.f, SETTINGS_HEADER_Y));
+            }
+        }
         for (int i = 0; i < static_cast<int>(sizeof(m_activityLines) / sizeof(m_activityLines[0])); ++i) {
             if (m_activityLines[i]) { m_activityLines[i]->setVisible(showLog); }
         }
@@ -5619,7 +6386,7 @@ finally {
         if (m_stageBackButton) { m_stageBackButton->setVisible(false); }
         if (m_stageForwardButton) { m_stageForwardButton->setVisible(false); }
 
-        if (m_settingsHeaderLabel) { m_settingsHeaderLabel->setVisible(showSettings); }
+        if (m_settingsHeaderLabel) { m_settingsHeaderLabel->setVisible(false); }
         if (m_settingsBar) { m_settingsBar->setVisible(showSettings); }
         if (m_themeSwatches) { m_themeSwatches->setVisible(showSettings); }
         if (m_settingsHintLabel) { m_settingsHintLabel->setVisible(showSettings); }
@@ -5653,23 +6420,27 @@ finally {
         ccColor3B live = state.isEnabled ? accentColor() : warningColor();
 
         if (m_stageIndexLabel) {
-            m_stageIndexLabel->setString(fmt::format("{:02}/{:02}", state.stageIndex + 1, stageTotalCount()).c_str());
+            m_stageIndexLabel->setString(uiText(fmt::format("{:02}/{:02}", state.stageIndex + 1, stageTotalCount())).c_str());
             m_stageIndexLabel->setColor(live);
         }
         if (m_stageNameLabel) {
-            m_stageNameLabel->setString(stageTitleAt(state.stageIndex).c_str());
+            m_stageNameLabel->setString(uiText(stageTitleAt(state.stageIndex)).c_str());
             m_stageNameLabel->setColor(state.isEnabled ? onSurfaceStrong() : warningColor());
         }
         if (m_stageDescriptionLabel) {
+            int allTicks = state.ticksAllModes;
+            int waveTicks = state.ticksWaveMode;
+            auto allUnit = tickUnit(allTicks);
+            auto waveUnit = tickUnit(waveTicks);
             auto description = state.isEnabled
-                ? fmt::format("{} ticks all  /  {} ticks wave", state.ticksAllModes, state.ticksWaveMode)
-                : std::string("raw input / stage disabled");
-            m_stageDescriptionLabel->setString(description.c_str());
+                ? trFormat(tr("{0} {1} all  /  {2} {3} wave"), allTicks, allUnit, waveTicks, waveUnit)
+                : tr("raw input / stage disabled");
+            m_stageDescriptionLabel->setString(uiText(description).c_str());
             m_stageDescriptionLabel->setColor(state.isEnabled ? softTextColor() : warningColor());
         }
 
         if (m_statusLabel) {
-            m_statusLabel->setString(state.isEnabled ? "buffer on" : "buffer off");
+            m_statusLabel->setString(uiText(tr(state.isEnabled ? "buffer on" : "buffer off")).c_str());
             m_statusLabel->setColor(state.isEnabled ? (lightSurface() ? softTextColor() : secondaryColor()) : warningColor());
 
             float labelWidth = m_statusLabel->getContentSize().width * m_statusLabel->getScale();
@@ -5823,7 +6594,7 @@ finally {
                 if (m_tickValueLabels[row]) {
                     int ticks = row == 0 ? shownAll : shownWave;
                     m_tickValueLabels[row]->setScale(0.62f * getUIFontScale());
-                    m_tickValueLabels[row]->setString(state.isEnabled ? fmt::format("{}t", ticks).c_str() : "off");
+                    m_tickValueLabels[row]->setString(uiText(state.isEnabled ? fmt::format("{}t", ticks).c_str() : "off").c_str());
                     m_tickValueLabels[row]->setColor(state.isEnabled ? onSurfaceStrong() : warningColor());
                     fitLabelToWidth(m_tickValueLabels[row], TICK_VALUE_W - 10.f);
                     m_tickValueLabels[row]->setVisible(showStageTab && !isCustomSelected);
@@ -5909,7 +6680,8 @@ finally {
             if (m_stageKeyLabel) {
                 m_stageKeyLabel->setVisible(showStageTab && !isMobileHost());
                 m_stageKeyLabel->setScale(0.58f * getUIFontScale());
-                m_stageKeyLabel->setString(fmt::format("key {}", stageKeyText(state.stageIndex)).c_str());
+                auto const keyText = stageKeyText(state.stageIndex);
+                m_stageKeyLabel->setString(uiText(trFormat(tr("key {0}"), keyText)).c_str());
                 fitLabelToWidth(m_stageKeyLabel, stageKeyRect().size.width - 16.f);
             }
 
@@ -5919,22 +6691,27 @@ finally {
                 m_stageTimingLabels[2]->setColor(overSafeTicks ? warningColor() : faintTextColor());
                 if (g_stageKeyCapture) {
                     m_stageTimingLabels[2]->setColor(accentColor());
-                    m_stageTimingLabels[2]->setString("waiting for key press...  esc cancels, backspace clears");
+                    auto const waiting = tr("waiting for key press...  esc cancels, backspace clears");
+                    m_stageTimingLabels[2]->setString(uiText(waiting).c_str());
                 }
                 else if (!state.isEnabled) {
-                    m_stageTimingLabels[2]->setString("raw input, nothing is buffered");
+                    m_stageTimingLabels[2]->setString(uiText("raw input, nothing is buffered").c_str());
                 }
                 else if (overSafeTicks) {
-                    m_stageTimingLabels[2]->setString(fmt::format("warning: over {} ticks may lag or work worse than {}", CUSTOM_TICKS_SAFE, CUSTOM_TICKS_SAFE).c_str());
+                    int const safe = CUSTOM_TICKS_SAFE;
+                    m_stageTimingLabels[2]->setString(uiText(trFormat(tr("warning: over {0} ticks may lag or work worse than {1}"), safe, safe)).c_str());
                 }
                 else if (isCustomSelected) {
-                    m_stageTimingLabels[2]->setString(fmt::format("tune each delay with -5 / -1 / +1 / +5, up to {} ticks", CUSTOM_TICKS_MAX).c_str());
+                    int const limit = CUSTOM_TICKS_MAX;
+                    m_stageTimingLabels[2]->setString(uiText(trFormat(tr("tune each delay with -5 / -1 / +1 / +5, up to {0} ticks"), limit)).c_str());
                 }
                 else if (canAddCustom) {
-                    m_stageTimingLabels[2]->setString("tap + custom to make an editable copy of this stage");
+                    auto const editable = tr("tap + custom to make an editable copy of this stage");
+                    m_stageTimingLabels[2]->setString(uiText(editable).c_str());
                 }
                 else {
-                    m_stageTimingLabels[2]->setString("custom stage limit reached");
+                    auto const limitReached = tr("custom stage limit reached");
+                    m_stageTimingLabels[2]->setString(uiText(limitReached).c_str());
                 }
                 m_stageTimingLabels[2]->setScale(0.60f * getUIFontScale());
                 float const hintRight = isMobileHost() ? CONTENT_RIGHT - 22.f : stageKeyRect().getMinX() - 12.f;
@@ -5970,12 +6747,12 @@ finally {
 
         if (m_activityCountLabel) {
             m_activityCountLabel->setScale(0.62f * getUIFontScale());
-            auto entryWord = logs.size() == 1 ? "event" : "events";
+            auto entryWord = eventUnit(static_cast<int>(logs.size()));
             std::string countText = fmt::format("/ {} {}", logs.size(), entryWord);
             if (paneScroll > 0) {
                 countText += fmt::format(" - back {}", paneScroll);
             }
-            m_activityCountLabel->setString(countText.c_str());
+            m_activityCountLabel->setString(uiText(countText).c_str());
             float natural = m_activityCountLabel->getContentSize().width * m_activityCountLabel->getScale();
             float right = m_activityCountLabel->getPositionX() + natural;
             float const limit = LOG_EXPAND_X - 12.f;
@@ -6024,12 +6801,12 @@ finally {
                 line->setColor(faintTextColor());
             }
             if (m_logViewCountLabel) {
-                auto entryWord = logs.size() == 1 ? "event" : "events";
+                auto entryWord = eventUnit(static_cast<int>(logs.size()));
                 std::string countText = fmt::format("{} {}", logs.size(), entryWord);
                 if (viewScroll > 0) {
                     countText += fmt::format(" - back {}", viewScroll);
                 }
-                m_logViewCountLabel->setString(countText.c_str());
+                m_logViewCountLabel->setString(uiText(countText).c_str());
             }
             if (m_logViewBar) {
                 glass::clear(m_logViewBar);
@@ -6046,20 +6823,25 @@ finally {
         bool const glowOn = getUIGlow();
         bool const glassOn = getUIGlass();
         if (m_settingsValueLabels[0]) {
-            m_settingsValueLabels[0]->setString(glowOn ? "on" : "off");
+            m_settingsValueLabels[0]->setString(uiText(tr(glowOn ? "on" : "off")).c_str());
             m_settingsValueLabels[0]->setColor(glowOn ? accentColor() : faintTextColor());
         }
         if (m_settingsValueLabels[1]) {
-            m_settingsValueLabels[1]->setString(fmt::format("{}%", std::lround(getUIPanelScale() * 100.f)).c_str());
+            m_settingsValueLabels[1]->setString(uiText(fmt::format("{}%", std::lround(getUIPanelScale() * 100.f))).c_str());
             m_settingsValueLabels[1]->setColor(onSurfaceStrong());
         }
         if (m_settingsValueLabels[2]) {
-            m_settingsValueLabels[2]->setString(fmt::format("{}%", std::lround(getUIFontScale() * 100.f)).c_str());
+            m_settingsValueLabels[2]->setString(uiText(fmt::format("{}%", std::lround(std::clamp(
+                static_cast<float>(Mod::get()->getSettingValue<double>("ui-font-scale")), FONT_SCALE_MIN, FONT_SCALE_MAX) * 100.f))).c_str());
             m_settingsValueLabels[2]->setColor(onSurfaceStrong());
         }
         if (m_settingsValueLabels[3]) {
-            m_settingsValueLabels[3]->setString(glassOn ? "glass" : "classic");
+            m_settingsValueLabels[3]->setString(uiText(tr(glassOn ? "glass" : "classic")).c_str());
             m_settingsValueLabels[3]->setColor(glassOn ? accentColor() : faintTextColor());
+        }
+        if (m_settingsValueLabels[4]) {
+            m_settingsValueLabels[4]->setString(uiText(tr(uiLanguageName(uiLanguage()))).c_str());
+            m_settingsValueLabels[4]->setColor(accentColor());
         }
         if (m_themeValueLabel) {
             ccColor3B const primary = getUIPrimaryColor();
@@ -6071,7 +6853,7 @@ finally {
                     break;
                 }
             }
-            m_themeValueLabel->setString(themeName);
+            m_themeValueLabel->setString(uiText(tr(themeName)).c_str());
             m_themeValueLabel->setColor(themeName[0] ? accentColor() : faintTextColor());
         }
 
@@ -6079,7 +6861,8 @@ finally {
         for (int index = 0; index < MODE_TICK_COUNT; ++index) {
             int const ticks = modeTicksAt(index);
             if (m_modeTickValueLabels[index]) {
-                m_modeTickValueLabels[index]->setString(ticks > 0 ? fmt::format("{}t", ticks).c_str() : "auto");
+                auto const autoText = tr("auto");
+                m_modeTickValueLabels[index]->setString(uiText(ticks > 0 ? fmt::format("{}t", ticks).c_str() : autoText).c_str());
                 m_modeTickValueLabels[index]->setColor(ticks > 0 ? onSurfaceStrong() : faintTextColor());
             }
             if (auto* icon = m_modeTickIcons[index]) {
@@ -6150,7 +6933,9 @@ finally {
         }
         pauseForPanel();
         layout();
-        glass::captureBackdrop(this);
+        // the first open of a launch has no backdrop yet and no shaders either, so it is asked for
+        // and built on a tick; every open after that grabs it here and the panel is glass at once
+        glass::captureBackdropWhenReady(this);
         refresh();
         schedule(schedule_selector(AfterflowOverlay::tickRefresh), 0.2f);
         schedule(schedule_selector(AfterflowOverlay::animTick));
@@ -6215,7 +7000,7 @@ finally {
         if (isMobileHost()) {
             if (m_launcher) {
                 m_launcher->setVisible(showFloatingLauncher());
-                m_launcher->setScale(1.f);
+                m_launcher->setScale(m_launcherScale);
             }
         }
         else {
@@ -6335,17 +7120,9 @@ finally {
         return true;
     }
 
-#ifdef AFTERFLOW_LEGACY_GEODE
-    // geode 5 has no way to tell the game that the wheel event was used, so the panel scroll is
-    // best effort there: the event still reaches the game underneath
-    void AfterflowOverlay::scrollWheel(float y, float) {
-        handleScrollWheel(y);
-    }
-#else
     bool AfterflowOverlay::scrollWheel(float y, float) {
         return handleScrollWheel(y);
     }
-#endif
 
     bool AfterflowOverlay::ccTouchBegan(CCTouch* touch, CCEvent*) {
         if (!touch) {
@@ -6424,13 +7201,14 @@ finally {
             CCPoint local = convertTouchToNodeSpace(touch);
             float deltaX = local.x - m_launcherPosition.x;
             float deltaY = local.y - m_launcherPosition.y;
-            if (deltaX * deltaX + deltaY * deltaY <= 38.f * 38.f) {
+            float const launcherReach = 38.f * m_launcherScale;
+            if (deltaX * deltaX + deltaY * deltaY <= launcherReach * launcherReach) {
                 m_isDraggingLauncher = true;
                 m_launcherMoved = false;
                 m_launcherDragStart = local;
                 m_launcherDragOffset = CCPoint(m_launcherPosition.x - local.x, m_launcherPosition.y - local.y);
                 m_launcher->stopAllActions();
-                m_launcher->setScale(1.08f);
+                m_launcher->setScale(m_launcherScale * 1.08f);
                 return true;
             }
         }
@@ -6535,7 +7313,7 @@ finally {
         if (m_isDraggingLauncher) {
             m_isDraggingLauncher = false;
             if (m_launcher) {
-                m_launcher->setScale(1.f);
+                m_launcher->setScale(m_launcherScale);
             }
             if (m_launcherMoved) {
                 saveLauncherPosition();
@@ -6676,7 +7454,7 @@ finally {
         if (m_isDraggingLauncher) {
             m_isDraggingLauncher = false;
             if (m_launcher) {
-                m_launcher->setScale(1.f);
+                m_launcher->setScale(m_launcherScale);
             }
             if (m_launcherMoved) {
                 saveLauncherPosition();
@@ -6898,9 +7676,9 @@ finally {
 
         CCPoint const zero(0.f, 0.f);
         if (!isLast) {
-            makeDeckButton(m_tutCard, tutorialSkipRect(zero), "skip", false, false, 0.62f);
+            makeDeckButton(m_tutCard, tutorialSkipRect(zero), tr("skip"), false, false, 0.62f);
         }
-        makeDeckButton(m_tutCard, tutorialNextRect(zero), isLast ? "done" : (isFirst ? "go" : "next"), true, false, 0.62f);
+        makeDeckButton(m_tutCard, tutorialNextRect(zero), tr(isLast ? "done" : (isFirst ? "go" : "next")), true, false, 0.62f);
     }
 
     void AfterflowOverlay::beginTutorialMotion(TutorialStep const& step) {
@@ -7123,17 +7901,19 @@ finally {
             if (!label) {
                 continue;
             }
-            char const* name = tabName(m_tabOrder[slot]);
+            auto name = tabName(m_tabOrder[slot]);
             char const* shown = label->getString();
             if (!shown || std::string(shown) != name) {
-                label->setString(name);
+                label->setString(uiText(name).c_str());
             }
             bool const isActive = slot == activeSlot;
             label->stopAllActions();
             label->setPosition(CCPoint(tabSlotRect(slot).getMidX(), TAB_LABEL_Y));
             label->setColor(isActive ? accentColor() : faintTextColor());
             label->setOpacity(isActive ? 255 : 185);
-            label->setScale(1.f);
+            // this ran after the label was built and threw the font scale away, which is why
+            // the tab row never got smaller with the rest of the ui
+            label->setScale(TAB_LABEL_SCALE * getUIFontScale());
         }
     }
 
@@ -7177,6 +7957,12 @@ finally {
         dt = std::min(dt, 0.05f);
 
         if (getUIGlass()) {
+            glass::requestPrograms();
+            // the deck is drawn with the classic alphas until the shaders exist, so the surface
+            // that picked those is rebuilt the moment they arrive and the panel turns to glass
+            if (glassIsLive() && !m_glassSurfacePainted) {
+                rebuildDeck();
+            }
             glass::step(std::min(dt, 1.f / 60.f));
             if (!isMobileHost() && m_deck) {
                 glass::steerLight(
@@ -7238,11 +8024,7 @@ finally {
 
     void AfterflowOverlay::endTickEdit() {
         if (m_editingRow >= 0 && m_editingRow < 2 && m_tickInputs[m_editingRow]) {
-#ifdef AFTERFLOW_LEGACY_GEODE
-            m_tickInputs[m_editingRow]->defocus();
-#else
             m_tickInputs[m_editingRow]->unfocus();
-#endif
         }
         m_editingRow = -1;
     }
@@ -7536,8 +8318,8 @@ finally {
                 int const cell = 1 + slot / 2;
                 bool const plus = (slot % 2) == 1;
                 char const* key = cell == 1 ? "ui-panel-scale" : "ui-font-scale";
-                double const low = cell == 1 ? 0.4 : 0.8;
-                double const high = 2.0;
+                double const low = cell == 1 ? PANEL_SCALE_MIN : FONT_SCALE_MIN;
+                double const high = cell == 1 ? PANEL_SCALE_MAX : FONT_SCALE_MAX;
                 double value = Mod::get()->getSettingValue<double>(key) + (plus ? 0.05 : -0.05);
                 value = std::round(std::clamp(value, low, high) * 100.0) / 100.0;
                 Mod::get()->setSettingValue<double>(key, value);
@@ -7555,10 +8337,16 @@ finally {
             else if (cell == 3) {
                 bool const glassOn = !getUIGlass();
                 Mod::get()->setSettingValue<bool>("ui-glass", glassOn);
-                // the backdrop must exist before any glass surface first draws through it
+                // the backdrop must exist before any glass surface first draws through it; the
+                // programs and the backdrop are both built on a tick, so the deck draws flat until then
                 if (glassOn) {
-                    glass::captureBackdrop(this);
+                    glass::captureBackdropWhenReady(this);
                 }
+                rebuildDeck();
+            }
+            else if (cell == 4) {
+                int const next = (uiLanguage() + 1) % LANG_COUNT;
+                Mod::get()->setSettingValue<std::string>("ui-language", uiLanguageName(next));
                 rebuildDeck();
             }
             return;
@@ -7646,14 +8434,14 @@ finally {
             return;
         }
         m_configStatusLabel->stopAllActions();
-        m_configStatusLabel->setString(text.c_str());
+        m_configStatusLabel->setString(uiText(text).c_str());
         m_configStatusLabel->setColor(ok ? accentColor() : warningColor());
         m_configStatusLabel->setOpacity(255);
         m_configStatusLabel->runAction(CCSequence::create(
             CCDelayTime::create(2.0f),
             CallFuncExt::create([this] {
                 if (m_configStatusLabel) {
-                    m_configStatusLabel->setString("");
+                    m_configStatusLabel->setString(uiText("").c_str());
                 }
             }),
             nullptr
@@ -7860,12 +8648,12 @@ finally {
         bool didCopy = geode::utils::clipboard::write(text.c_str());
         if (m_copyLabel) {
             m_copyLabel->stopAllActions();
-            m_copyLabel->setString(didCopy ? "copied" : "failed");
+            m_copyLabel->setString(uiText(tr(didCopy ? "copied" : "failed")).c_str());
             m_copyLabel->runAction(CCSequence::create(
                 CCDelayTime::create(1.2f),
                 CallFuncExt::create([this] {
                     if (m_copyLabel) {
-                        m_copyLabel->setString("copy");
+                        m_copyLabel->setString(uiText(tr("copy")).c_str());
                     }
                 }),
                 nullptr
@@ -7964,23 +8752,32 @@ finally {
         }
     }
 
+    // The overlay is a child of the scene it was built for. A scene can be torn down
+    // without the director updating its running scene in the same frame, so walking a
+    // scene's child array from a deferred callback can hit an array that is already
+    // gone. We therefore remember the overlay we created and the scene it belongs to
+    // instead of searching the scene for it.
+    AfterflowOverlay* g_afterflowOverlay = nullptr;
+    CCScene* g_afterflowOverlayScene = nullptr;
+
     AfterflowOverlay* activeAfterflowOverlay() {
-        auto* scene = CCScene::get();
-        if (!scene) {
+        if (!g_afterflowOverlay) {
             return nullptr;
         }
-        return childByType<AfterflowOverlay>(scene);
+        // comparing the pointers is safe even when the scene was already destroyed
+        if (g_afterflowOverlayScene != CCScene::get()) {
+            return nullptr;
+        }
+        return g_afterflowOverlay;
     }
 
     void detachAfterflowOverlay() {
-        auto* scene = CCScene::get();
-        if (!scene) {
-            return;
-        }
-        if (auto* overlay = childByType<AfterflowOverlay>(scene)) {
+        if (auto* overlay = activeAfterflowOverlay()) {
             overlay->closePanel();
             overlay->removeFromParentAndCleanup(true);
         }
+        g_afterflowOverlay = nullptr;
+        g_afterflowOverlayScene = nullptr;
     }
 
     void refreshAfterflowOverlay() {
@@ -7990,7 +8787,10 @@ finally {
     }
 
     void buildAfterflowOverlay(CCScene* scene) {
-        if (!scene || childByType<AfterflowOverlay>(scene)) {
+        if (!scene) {
+            return;
+        }
+        if (g_afterflowOverlay && g_afterflowOverlayScene == scene) {
             return;
         }
         if (editorSceneActive(scene)) {
@@ -8011,6 +8811,8 @@ finally {
         }
         overlay->setZOrder(9999);
         scene->addChild(overlay);
+        g_afterflowOverlay = overlay;
+        g_afterflowOverlayScene = scene;
         static bool announcedAttach = false;
         if (!announcedAttach) {
             announcedAttach = true;
@@ -8018,15 +8820,20 @@ finally {
         }
     }
 
-    void queueOverlayBuild(int attempts) {
-        Loader::get()->queueInMainThread([attempts] {
+    void queueOverlayBuild(CCScene* scene, int attempts) {
+        Loader::get()->queueInMainThread([scene, attempts] {
             auto* runningScene = CCScene::get();
             if (!runningScene) {
                 return;
             }
-            if (typeinfo_cast<CCTransitionScene*>(runningScene)) {
+            // The scene of the event is the scene that is about to run. It is only ever
+            // compared here, never dereferenced while it does not run: a scene that was
+            // replaced in the meantime can already be destroyed and its child array would
+            // be gone by then. While a transition runs the new scene is not the running
+            // one yet, so the build simply waits for the transition to finish.
+            if (runningScene != scene) {
                 if (attempts < 120) {
-                    queueOverlayBuild(attempts + 1);
+                    queueOverlayBuild(scene, attempts + 1);
                 }
                 return;
             }
@@ -8035,10 +8842,13 @@ finally {
     }
 
     void attachAfterflowOverlay(CCScene* scene) {
-        if (!scene || childByType<AfterflowOverlay>(scene)) {
+        if (!scene) {
             return;
         }
-        queueOverlayBuild(0);
+        if (g_afterflowOverlay && g_afterflowOverlayScene == scene) {
+            return;
+        }
+        queueOverlayBuild(scene, 0);
     }
 
     void ensureAfterflowOverlay() {
@@ -8066,10 +8876,10 @@ finally {
         if (!scene || typeinfo_cast<CCTransitionScene*>(scene)) {
             return;
         }
-        auto* overlay = childByType<AfterflowOverlay>(scene);
+        auto* overlay = activeAfterflowOverlay();
         if (!overlay) {
             buildAfterflowOverlay(scene);
-            overlay = childByType<AfterflowOverlay>(scene);
+            overlay = activeAfterflowOverlay();
         }
         if (overlay) {
             overlay->togglePanel();
@@ -8138,10 +8948,16 @@ finally {
         state.isInjecting = false;
     }
 
-    void pressGhost(PlayerObject* ghostPlayer, bool isDown) {
+    void pressGhost(PlayerObject* ghostPlayer, bool isDown, bool allowsOrbBoost = false) {
         (ghostPlayer == state.ghostPlayer1 ? state.isHeld1 : state.isHeld2) = isDown;
         if (isDown) {
+            // a press makes the game fire every orb the player is touching again (the
+            // click orb boost). The flag tells the orb hooks that this firing is a boost.
+            state.inOrbBoost = true;
+            state.orbBoostAllowed = allowsOrbBoost;
             ghostPlayer->pushButton(PlayerButton::Jump);
+            state.inOrbBoost = false;
+            state.orbBoostAllowed = false;
         }
         else {
             ghostPlayer->releaseButton(PlayerButton::Jump);
@@ -8192,10 +9008,7 @@ finally {
         //    the ghost never got that boost and had to fake a click instead.
         //  - m_touchedRings, m_hasEverHitRing, m_hasEverJumped and m_touchedCustomRing gate the same
         //    behaviour inside the game, so they are copied as well.
-#ifndef AFTERFLOW_LEGACY_GEODE
-        // the 2.2081 bindings do not expose the used ring set, so that build keeps the old behaviour
         ghostPlayer->m_usedRings = realPlayer->m_usedRings;
-#endif
         ghostPlayer->m_touchedRings = realPlayer->m_touchedRings;
         ghostPlayer->m_hasEverHitRing = realPlayer->m_hasEverHitRing;
         ghostPlayer->m_hasEverJumped = realPlayer->m_hasEverJumped;
@@ -8377,6 +9190,7 @@ finally {
         state.objectSnapshots.clear();
         state.simulationUsedObjects.clear();
         state.usedOrbs.clear();
+        state.boostedOrbs.clear();
         state.simulationDisabledObjects.clear();
     }
 
@@ -8495,9 +9309,9 @@ finally {
             state.simulationTick = currentTick;
 
             if (currentTick == delayTicks && !state.skipPressHandling) {
-                pressGhost(state.ghostPlayer1, isDown);
+                pressGhost(state.ghostPlayer1, isDown, true);
                 if (isSecondPlayer) {
-                    pressGhost(state.ghostPlayer2, isDown);
+                    pressGhost(state.ghostPlayer2, isDown, true);
                 }
             }
             if (state.retapTick >= 0) {
@@ -9492,7 +10306,6 @@ finally {
 }
 
 $on_mod(Loaded) {
-
     log::info("afterflow: load start ({})", hostOSName());
 
     constexpr int STAGE_SCHEMA_VERSION = 2;
@@ -9515,6 +10328,13 @@ $on_mod(Loaded) {
     setupKeybinds();
     setupStageKeybinds();
     static auto sceneListener = SceneEvent().listen([](CCScene* scene) {
+        // A scene event is the one moment where the scene is guaranteed to be alive, so
+        // this is where the editor lookup and the overlay are set up.
+        g_currentScene = scene;
+        g_currentSceneIsEditor = scene && findDescendant<LevelEditorLayer>(scene) != nullptr;
+        // the overlay of the previous scene goes away with that scene
+        g_afterflowOverlay = nullptr;
+        g_afterflowOverlayScene = nullptr;
         attachAfterflowOverlay(scene);
     });
     (void)sceneListener;
@@ -9539,6 +10359,13 @@ $on_mod(Loaded) {
             overlay->rebuildDeck();
         }
     });
+    // the whole deck is built with the strings of the active language, and the labels also
+    // switch font, so a language change needs a full rebuild
+    static auto languageListener = listenForSettingChanges<std::string>("ui-language", [](std::string const&) {
+        if (auto* overlay = activeAfterflowOverlay()) {
+            overlay->rebuildDeck();
+        }
+    });
     static auto fontScaleListener = listenForSettingChanges<double>("ui-font-scale", [](double) {
         if (auto* overlay = activeAfterflowOverlay()) {
             overlay->rebuildDeck();
@@ -9551,12 +10378,15 @@ $on_mod(Loaded) {
             overlay->rebuildDeck();
         }
         if (glassOn) {
-            glass::captureBackdrop(overlay);
+            // a setting change is not a place to compile a shader either: without the programs the
+            // backdrop waits for the tick that builds them, with them it is grabbed here
+            glass::captureBackdropWhenReady(overlay);
         }
     });
     (void)primaryColorListener;
     (void)secondaryColorListener;
     (void)panelScaleListener;
+    (void)languageListener;
     (void)fontScaleListener;
     (void)glassListener;
     say("starting mode: {}", stageBanner());
@@ -9598,17 +10428,10 @@ class $modify(BufPlayLayer, PlayLayer) {
         forgetPress();
     }
 
-#ifdef AFTERFLOW_LEGACY_GEODE
-    bool init(GJGameLevel* gameLevel, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(gameLevel, useReplay, dontCreateObjects)) {
-            return false;
-        }
-#else
     bool init(GJGameLevel* gameLevel, bool dontCreateObjects) {
         if (!PlayLayer::init(gameLevel, dontCreateObjects)) {
             return false;
         }
-#endif
         g_inEditor = false;
         dropGhosts();
         readSettings();
@@ -9968,7 +10791,6 @@ class $modify(BufPauseLayer, PauseLayer) {
         }
         button->setID("afterflow-pause-button"_spr);
         this->addChild(button, 100);
-        log::info("afterflow: shovel pause button");
         button->settleAt(fallback);
     }
 };
@@ -10221,6 +11043,15 @@ class $modify(BufPlayerObject, PlayerObject) {
             // deliberately clears that set on a press so the click-orb boost can happen. The mod used to
             // block the second jump itself, which threw that boost away, so the base call is always made and
             // the real bookkeeping decides the outcome.
+            if (state.inOrbBoost) {
+                if (!state.orbBoostAllowed || state.boostedOrbs.contains(ringObject)) {
+                    // The boost may only happen for the press that the mod sends to the real
+                    // game, and only once per orb: a retap inside the simulation must not
+                    // fire an orb again.
+                    return;
+                }
+                state.boostedOrbs.insert(ringObject);
+            }
             snapshotObject(ringObject);
 
             double verticalVelocity = m_yVelocity;
@@ -10246,6 +11077,13 @@ class $modify(BufPlayerObject, PlayerObject) {
 
     void startDashing(DashRingObject* dashRing) {
         if (state.isSimulating && isGhost(this)) {
+            if (state.inOrbBoost) {
+                if (!state.orbBoostAllowed || state.boostedOrbs.contains(dashRing)) {
+                    // the dash orb may only be boosted by the press the real game sees
+                    return;
+                }
+                state.boostedOrbs.insert(dashRing);
+            }
             state.usedOrbs.insert(dashRing);
             if (state.orbUseTick < 0) {
                 state.orbUseTick = state.simulationTick;
